@@ -189,7 +189,7 @@ class AppState:
         # without disturbing other browsers that happened to share the
         # same prior view selection. Each broadcast renders status once
         # per unique view_id and fans out to the matching clients.
-        self.ws_clients: dict[WebSocket, dict[str, str | None]] = {}
+        self.ws_clients: dict[WebSocket, dict[str, Any]] = {}
         self.last_source: str | None = None
         self.last_cloud_meta: dict | None = None
         # Per-expansion-battery cache. Refreshed every BATTERY_PACK_REFRESH_S
@@ -1098,12 +1098,19 @@ async def broadcast(message: dict[str, Any]) -> None:
     """Send the same payload to every connected client. Use for global
     events (alerts, automation_fired) where every browser sees the same
     thing. For status/telemetry use `broadcast_status` so each client
-    gets their per-view render."""
+    gets their per-view render. Skips backgrounded (`paused=True`) tabs
+    so frames don't accumulate in suspended browser buffers."""
     if not state.ws_clients:
+        return
+    active_ws = [
+        ws for ws, info in list(state.ws_clients.items())
+        if not info.get("paused")
+    ]
+    if not active_ws:
         return
     payload = json.dumps(message)
     dead: list[WebSocket] = []
-    for ws in state.ws_clients:
+    for ws in active_ws:
         try:
             await ws.send_text(payload)
         except Exception:
@@ -1115,12 +1122,16 @@ async def broadcast(message: dict[str, Any]) -> None:
 async def broadcast_status(message_type: str = "status") -> None:
     """Render `serialize_status` per unique view_device_id and fan out
     to the matching clients. Memoizes by view so we render once even
-    when several browsers share the same selection (the common case)."""
+    when several browsers share the same selection (the common case).
+    Skips backgrounded (`paused=True`) tabs so Safari/WebKit doesn't
+    replay minutes/hours of buffered frames on tab return."""
     if not state.ws_clients:
         return
     rendered: dict[str | None, str] = {}
     dead: list[WebSocket] = []
-    for ws, info in state.ws_clients.items():
+    for ws, info in list(state.ws_clients.items()):
+        if info.get("paused"):
+            continue
         view_id = info.get("view_id")
         if view_id not in rendered:
             rendered[view_id] = json.dumps({
@@ -1426,6 +1437,20 @@ def _view_history(device_sn: str | None) -> list[dict]:
         return []
 
 
+_last_serialized_server_ts: float = 0.0
+
+
+def _next_server_ts() -> float:
+    """Return a strictly monotonically increasing Unix timestamp (seconds)
+    for status snapshots so clients can discard out-of-order or buffered payloads."""
+    global _last_serialized_server_ts
+    now = time.time()
+    if now <= _last_serialized_server_ts:
+        now = _last_serialized_server_ts + 1e-6
+    _last_serialized_server_ts = now
+    return now
+
+
 def serialize_status(view_device_id: str | None = None) -> dict[str, Any]:
     """Build the WS/REST status payload.
 
@@ -1530,6 +1555,7 @@ def serialize_status(view_device_id: str | None = None) -> dict[str, Any]:
         watchdog_state = inverter_watchdog.state_to_dict(
             inverter_watchdog.get_state(view_sn))
     return {
+        "server_ts": _next_server_ts(),
         "connection_status": state.connection_status,
         "connection_error": state.connection_error,
         "device_online": telemetry.get("device_online", True) if telemetry else True,
@@ -10297,14 +10323,40 @@ async def websocket_endpoint(ws: WebSocket):
     # spuriously dragging other browsers along.
     view_id = ws.cookies.get(VIEW_DEVICE_COOKIE) or None
     await ws.accept()
-    state.ws_clients[ws] = {"view_id": view_id, "auth_token": auth_token}
+    state.ws_clients[ws] = {"view_id": view_id, "auth_token": auth_token, "paused": False}
     try:
         await ws.send_text(json.dumps({
             "type": "snapshot",
             "data": serialize_status(view_device_id=view_id),
         }))
         while True:
-            await ws.receive_text()
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            info = state.ws_clients.get(ws)
+            if info is None:
+                continue
+            mtype = msg.get("type")
+            if mtype == "visibility":
+                hidden = bool(msg.get("hidden"))
+                info["paused"] = hidden
+                if not hidden:
+                    cur_view = info.get("view_id")
+                    await ws.send_text(json.dumps({
+                        "type": "snapshot",
+                        "data": serialize_status(view_device_id=cur_view),
+                    }))
+            elif mtype == "sync":
+                info["paused"] = False
+                cur_view = info.get("view_id")
+                await ws.send_text(json.dumps({
+                    "type": "snapshot",
+                    "data": serialize_status(view_device_id=cur_view),
+                }))
     except WebSocketDisconnect:
         pass
     finally:

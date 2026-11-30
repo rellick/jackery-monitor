@@ -7577,3 +7577,14 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
     margin-top: 6px;
   }
 }
+
+/* Suppress CSS transitions & KPI value pulse when snapping directly to latest
+   values upon initial load or returning from a backgrounded Safari tab. */
+html.vigie-no-transitions *,
+html.vigie-no-transitions *::before,
+html.vigie-no-transitions *::after {
+  transition: none !important;
+}
+html.vigie-no-transitions .kpi-value.changed > span:first-child {
+  animation: none !important;
+}

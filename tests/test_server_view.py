@@ -368,3 +368,42 @@ def test_view_history_is_cached(server_state, monkeypatch):
     server_state.serialize_status(view_device_id="id-B")
     server_state.serialize_status(view_device_id="id-B")
     assert calls["live_chart_hydrates"] == 1
+
+
+async def test_serialize_status_server_ts_and_ws_pause(server_state):
+    """Ensure serialize_status includes strictly increasing server_ts and
+    broadcast_status skips paused (backgrounded) WebSocket clients."""
+    import json
+
+    s1 = server_state.serialize_status(view_device_id=None)
+    s2 = server_state.serialize_status(view_device_id=None)
+    assert isinstance(s1["server_ts"], float)
+    assert s2["server_ts"] > s1["server_ts"]
+
+    class FakeWS:
+        def __init__(self):
+            self.sent: list[str] = []
+
+        async def send_text(self, payload: str):
+            self.sent.append(payload)
+
+    ws_visible = FakeWS()
+    ws_hidden = FakeWS()
+    server_state.state.ws_clients.clear()
+    server_state.state.ws_clients[ws_visible] = {
+        "view_id": None, "auth_token": "tok-1", "paused": False,
+    }
+    server_state.state.ws_clients[ws_hidden] = {
+        "view_id": None, "auth_token": "tok-2", "paused": True,
+    }
+
+    await server_state.broadcast_status("telemetry")
+    await server_state.broadcast({"type": "kasa_updated", "data": {"host": "1.2.3.4"}})
+
+    assert len(ws_visible.sent) == 2
+    assert len(ws_hidden.sent) == 0
+
+    parsed = json.loads(ws_visible.sent[0])
+    assert parsed["type"] == "telemetry"
+    assert "server_ts" in parsed["data"]
+

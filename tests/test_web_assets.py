@@ -76,6 +76,8 @@ def test_app_js_basic_sanity():
     # Ensure crucial event handlers and initialization functions are present
     assert "async function boot()" in app_js
     assert "function connectWs()" in app_js
+    assert "function _wakeAndJumpToLatest()" in app_js
+    assert "function beginInstantSnapWindow(" in app_js
     assert "applyStatus(" in app_js
 
 

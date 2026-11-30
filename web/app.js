@@ -380,12 +380,67 @@ function show(el, on = true) { if (!el) return; if (on) el.removeAttribute('hidd
 // Animate a number element from its current value to a new one, with a brief
 // amber pulse on the parent .kpi-value when the value actually changes. Used
 // for "live" feel on output/input/battery KPIs without per-tick churn.
+// Suppressed automatically while the tab is hidden or right after returning
+// to the tab so values snap instantaneously without fast-forward counting.
 const _animState = new WeakMap();
+const _activeAnimEls = new Set();
+let _snapValuesInstantUntil = 0;
+let _noTransitionsTimer = null;
+
+function beginInstantSnapWindow(durationMs = 1500) {
+  _snapValuesInstantUntil = performance.now() + durationMs;
+  cancelAllNumberAnimations();
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.classList.add('vigie-no-transitions');
+    if (_noTransitionsTimer) clearTimeout(_noTransitionsTimer);
+    _noTransitionsTimer = setTimeout(() => {
+      _noTransitionsTimer = null;
+      document.documentElement.classList.remove('vigie-no-transitions');
+    }, 500);
+  }
+}
+
+function finishInstantSnapAfterPaint() {
+  if (typeof document === 'undefined' || !document.documentElement) return;
+  if (!document.documentElement.classList.contains('vigie-no-transitions')) return;
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      if (_noTransitionsTimer) {
+        clearTimeout(_noTransitionsTimer);
+        _noTransitionsTimer = null;
+      }
+      document.documentElement.classList.remove('vigie-no-transitions');
+    });
+  });
+}
+
+function cancelAllNumberAnimations() {
+  for (const el of _activeAnimEls) {
+    const st = _animState.get(el);
+    if (st?.raf) cancelAnimationFrame(st.raf);
+    if (st && isFinite(st.target)) {
+      el.textContent = st.target.toFixed(st.digits || 0);
+      _animState.set(el, { value: st.target });
+    }
+  }
+  _activeAnimEls.clear();
+}
+
 function animateNumber(el, target, digits = 0, duration = 600) {
   if (!el || target == null || Number.isNaN(target)) return;
   const numericTarget = Number(target);
-  const previous = _animState.get(el)?.value ?? Number(el.textContent.replace(/[^\-\d.]/g,''));
-  if (!isFinite(previous) || previous === numericTarget) {
+  const prev = _animState.get(el);
+  const cleanedText = el.textContent.replace(/[^\-\d.]/g, '');
+  const previous = prev?.value ?? (cleanedText !== '' ? Number(cleanedText) : NaN);
+  const shouldSnapImmediately =
+    duration <= 0 ||
+    (typeof document !== 'undefined' && document.hidden) ||
+    performance.now() < _snapValuesInstantUntil ||
+    !isFinite(previous) ||
+    previous === numericTarget;
+  if (shouldSnapImmediately) {
+    if (prev?.raf) cancelAnimationFrame(prev.raf);
+    _activeAnimEls.delete(el);
     el.textContent = numericTarget.toFixed(digits);
     _animState.set(el, { value: numericTarget });
     return;
@@ -398,23 +453,30 @@ function animateNumber(el, target, digits = 0, duration = 600) {
     pulseHost.classList.add('changed');
   }
   // Cancel any previous tween still running.
-  const prev = _animState.get(el);
   if (prev?.raf) cancelAnimationFrame(prev.raf);
   const start = performance.now();
   const from = previous;
+  _activeAnimEls.add(el);
   const tick = (now) => {
+    if ((typeof document !== 'undefined' && document.hidden) || performance.now() < _snapValuesInstantUntil) {
+      _activeAnimEls.delete(el);
+      el.textContent = numericTarget.toFixed(digits);
+      _animState.set(el, { value: numericTarget });
+      return;
+    }
     const t = Math.min(1, (now - start) / duration);
     // ease-out cubic
     const k = 1 - Math.pow(1 - t, 3);
     const v = from + (numericTarget - from) * k;
     el.textContent = v.toFixed(digits);
     if (t < 1) {
-      _animState.set(el, { value: v, raf: requestAnimationFrame(tick) });
+      _animState.set(el, { value: v, target: numericTarget, digits, raf: requestAnimationFrame(tick) });
     } else {
+      _activeAnimEls.delete(el);
       _animState.set(el, { value: numericTarget });
     }
   };
-  _animState.set(el, { value: from, raf: requestAnimationFrame(tick) });
+  _animState.set(el, { value: from, target: numericTarget, digits, raf: requestAnimationFrame(tick) });
 }
 
 // ============================================================
@@ -15896,9 +15958,30 @@ $('brand-home')?.addEventListener('click', (e) => {
 // is read-only). The .switch tiles are now plain status indicators.
 
 // ============================================================
-// WEBSOCKET
+// WEBSOCKET & BACKGROUND TAB WAKE SYNCHRONIZATION
 // ============================================================
 let _wsLiveConnected = false;
+let _activeWs = null;
+let _wsReconnectTimer = null;
+let _wsCoalesceRaf = null;
+let _wsPendingStatus = null;
+let _awaitingImmediateSnap = false;
+let _lastWsMessageMs = 0;
+let _lastAppliedServerTs = 0;
+let _serverClockOffsetS = null;
+let _lastJsAliveMs = Date.now();
+let _tabHiddenAtMs = (typeof document !== 'undefined' && document.hidden) ? Date.now() : 0;
+let _wakeEpoch = 0;
+let _lastWakeSyncMs = 0;
+let _triggerImmediateStatusPoll = null;
+
+// 1-second main-thread liveness tick while visible so we can detect Safari
+// App Nap, window occlusion, or sleep-wake freezes even if visibilitychange didn't fire.
+setInterval(() => {
+  if (typeof document === 'undefined' || !document.hidden) {
+    _lastJsAliveMs = Date.now();
+  }
+}, 1000);
 
 function _updateVigieConnPill(state, customText) {
   const pill = $('conn-pill');
@@ -15920,20 +16003,155 @@ function _updateVigieConnPill(state, customText) {
   }
 }
 
+function _teardownActiveWs() {
+  if (_wsReconnectTimer) {
+    clearTimeout(_wsReconnectTimer);
+    _wsReconnectTimer = null;
+  }
+  if (_wsCoalesceRaf) {
+    cancelAnimationFrame(_wsCoalesceRaf);
+    _wsCoalesceRaf = null;
+  }
+  _wsPendingStatus = null;
+  if (_activeWs) {
+    const old = _activeWs;
+    _activeWs = null;
+    old.onopen = null;
+    old.onmessage = null;
+    old.onclose = null;
+    old.onerror = null;
+    try { old.close(); } catch {}
+  }
+  _wsLiveConnected = false;
+}
+
+function _scheduleCoalescedStatus(data, immediate = false) {
+  if (!data) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  const ts = Number(data.server_ts || 0);
+  if (ts > 0 && _lastAppliedServerTs > 0 && ts < _lastAppliedServerTs) {
+    return;
+  }
+  if (immediate || _awaitingImmediateSnap || !lastStatus) {
+    if (_wsCoalesceRaf) {
+      cancelAnimationFrame(_wsCoalesceRaf);
+      _wsCoalesceRaf = null;
+    }
+    _wsPendingStatus = null;
+    _awaitingImmediateSnap = false;
+    applyStatus(data);
+    finishInstantSnapAfterPaint();
+    return;
+  }
+  const pendingTs = Number(_wsPendingStatus?.server_ts || 0);
+  if (!_wsPendingStatus || ts === 0 || ts >= pendingTs) {
+    _wsPendingStatus = data;
+  }
+  if (!_wsCoalesceRaf) {
+    _wsCoalesceRaf = requestAnimationFrame(() => {
+      _wsCoalesceRaf = null;
+      const latest = _wsPendingStatus;
+      _wsPendingStatus = null;
+      if (latest && !(typeof document !== 'undefined' && document.hidden)) {
+        applyStatus(latest);
+        finishInstantSnapAfterPaint();
+      }
+    });
+  }
+}
+
+function _wakeAndJumpToLatest() {
+  const now = Date.now();
+  if (typeof document !== 'undefined' && document.hidden) return;
+  if (now - _lastWakeSyncMs < 1500) return;
+  _lastWakeSyncMs = now;
+  _lastJsAliveMs = now;
+  const hiddenDurationMs = _tabHiddenAtMs > 0 ? (now - _tabHiddenAtMs) : 0;
+  _tabHiddenAtMs = 0;
+  _wakeEpoch += 1;
+
+  // Suppress number tweens and CSS transitions so values jump straight to latest
+  beginInstantSnapWindow(1800);
+  _awaitingImmediateSnap = true;
+
+  // Detach & close any existing WebSocket so Safari/WebKit immediately drops
+  // all historical messages queued in TCP / NetworkProcess IPC buffers
+  _teardownActiveWs();
+
+  // Open a fresh WebSocket (which sends a single current "snapshot") and run
+  // an immediate /api/status fetch in parallel so whichever arrives first paints.
+  connectWs();
+  if (typeof _triggerImmediateStatusPoll === 'function') {
+    _triggerImmediateStatusPoll(true);
+  }
+
+  // Refresh historical chart series if the tab was away for over a minute
+  if (hiddenDurationMs > 60_000) {
+    if (typeof fetchEnergyHistory === 'function') fetchEnergyHistory();
+    if (activeTab === 'cost' && typeof loadCostTab === 'function') loadCostTab();
+    if (activeTab === 'forecast' && typeof fetchForecast === 'function') fetchForecast();
+  }
+}
+
 function connectWs() {
+  _teardownActiveWs();
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  _activeWs = ws;
   ws.onopen = () => {
+    if (_activeWs !== ws) return;
     _wsLiveConnected = true;
     _updateVigieConnPill('connected');
+    if (typeof document !== 'undefined' && document.hidden) {
+      try { ws.send(JSON.stringify({ type: 'visibility', hidden: true })); } catch {}
+    }
   };
   ws.onmessage = (ev) => {
+    if (_activeWs !== ws) return;
+    const nowMs = Date.now();
+    const freezeGapMs = nowMs - _lastJsAliveMs;
+    _lastJsAliveMs = nowMs;
+
+    if (typeof document !== 'undefined' && document.hidden) {
+      return;
+    }
+
+    // If Safari froze JS (App Nap / sleep / background tab) before queued WS
+    // frames started draining, discard the backlogged socket immediately.
+    if (freezeGapMs > 4500) {
+      _wakeAndJumpToLatest();
+      return;
+    }
+
     _wsLiveConnected = true;
+    _lastWsMessageMs = nowMs;
     _updateVigieConnPill('connected');
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === 'snapshot' || msg.type === 'telemetry' || msg.type === 'status') {
-      applyStatus(msg.data);
+      const d = msg.data;
+      const srvTs = Number(d?.server_ts || 0);
+      if (msg.type === 'snapshot') {
+        if (srvTs > 0) {
+          _serverClockOffsetS = srvTs - (nowMs / 1000);
+        }
+        _scheduleCoalescedStatus(d, true);
+      } else {
+        if (srvTs > 0) {
+          const observedOffset = srvTs - (nowMs / 1000);
+          if (_serverClockOffsetS === null || observedOffset > _serverClockOffsetS) {
+            _serverClockOffsetS = observedOffset;
+          } else {
+            const estServerNow = (nowMs / 1000) + _serverClockOffsetS;
+            if (estServerNow - srvTs > 8.0) {
+              // Frame sat in a throttled receive buffer (>8s old) — purge & jump to latest
+              _wakeAndJumpToLatest();
+              return;
+            }
+          }
+        }
+        _scheduleCoalescedStatus(d, false);
+      }
     } else if (msg.type === 'alert') {
       const b = $('alert-banner');
       if (b) {
@@ -15953,9 +16171,14 @@ function connectWs() {
     }
   };
   ws.onclose = () => {
+    if (_activeWs !== ws) return;
+    _activeWs = null;
     _wsLiveConnected = false;
+    if (typeof document !== 'undefined' && document.hidden) {
+      return;
+    }
     _updateVigieConnPill('connecting');
-    setTimeout(connectWs, 2000);
+    _wsReconnectTimer = setTimeout(connectWs, 2000);
   };
   ws.onerror = () => { try { ws.close(); } catch {} };
 }
@@ -16066,6 +16289,13 @@ function _onAutomationFiredPush(data) {
 // ============================================================
 function applyStatus(s) {
   if (!s) return;
+  const srvTs = Number(s.server_ts || 0);
+  if (srvTs > 0) {
+    if (_lastAppliedServerTs > 0 && srvTs < _lastAppliedServerTs) {
+      return;
+    }
+    _lastAppliedServerTs = srvTs;
+  }
   if (_pendingViewSwitch) {
     if (Date.now() > _pendingViewSwitch.until) {
       _pendingViewSwitch = null;
@@ -16583,7 +16813,10 @@ function makeKasaPlugToggle({ buttonId, stateId, controllerName,
     }
   });
 
-  setInterval(refresh, 30_000);
+  setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    refresh().catch(() => {});
+  }, 30_000);
   refresh().catch(() => {});
 
   return { refresh };
@@ -19752,8 +19985,37 @@ async function releaseWakeLock() {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && isKeepAwakeOn()) {
-    requestWakeLock();
+  if (document.visibilityState === 'hidden') {
+    _tabHiddenAtMs = Date.now();
+    cancelAllNumberAnimations();
+    if (_wsCoalesceRaf) {
+      cancelAnimationFrame(_wsCoalesceRaf);
+      _wsCoalesceRaf = null;
+    }
+    _wsPendingStatus = null;
+    if (_activeWs && _activeWs.readyState === WebSocket.OPEN) {
+      try {
+        _activeWs.send(JSON.stringify({ type: 'visibility', hidden: true }));
+      } catch {}
+    }
+  } else if (document.visibilityState === 'visible') {
+    if (isKeepAwakeOn()) {
+      requestWakeLock();
+    }
+    _wakeAndJumpToLatest();
+  }
+});
+
+window.addEventListener('pageshow', (ev) => {
+  if (ev.persisted || (Date.now() - _lastJsAliveMs > 3000)) {
+    _wakeAndJumpToLatest();
+  }
+});
+
+window.addEventListener('focus', () => {
+  if ((typeof document === 'undefined' || !document.hidden) &&
+      ((Date.now() - _lastJsAliveMs > 3000) || !_wsLiveConnected || (Date.now() - _lastWsMessageMs > 15_000))) {
+    _wakeAndJumpToLatest();
   }
 });
 
@@ -20717,33 +20979,48 @@ function initHeroSortable() {
     .catch(() => {});
 
   if (ok) fetchEodForecast();
-  setInterval(fetchEodForecast, 30 * 60_000);
+  setInterval(() => { if (!document.hidden) fetchEodForecast(); }, 30 * 60_000);
 
   if (ok) fetchBatteryPacks();
-  setInterval(fetchBatteryPacks, 30_000);
+  setInterval(() => { if (!document.hidden) fetchBatteryPacks(); }, 30_000);
 
   let _statusPollInFlight = false;
-  async function pollStatus() {
-    if (_statusPollInFlight) return;
+  async function pollStatus(force = false) {
+    if (!force) {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (_wsLiveConnected && (Date.now() - _lastWsMessageMs) < 12_000) return;
+      if (_statusPollInFlight) return;
+    }
+    const reqEpoch = _wakeEpoch;
     _statusPollInFlight = true;
     try {
       const r = await fetch('/api/status', { cache: 'no-store' });
-      if (r.ok) applyStatus(await r.json());
+      if (!r.ok) return;
+      const j = await r.json();
+      if (reqEpoch !== _wakeEpoch) return;
+      if (typeof document !== 'undefined' && document.hidden && !force) return;
+      const srvTs = Number(j?.server_ts || 0);
+      if (srvTs > 0) {
+        _serverClockOffsetS = srvTs - (Date.now() / 1000);
+      }
+      _scheduleCoalescedStatus(j, force);
     } catch {} finally {
       _statusPollInFlight = false;
     }
   }
-  pollStatus();
-  setInterval(pollStatus, 2000);
+  _triggerImmediateStatusPoll = pollStatus;
+  beginInstantSnapWindow(1500);
+  pollStatus(true);
+  setInterval(() => pollStatus(false), 2000);
 
-  setInterval(fetchEnergyHistory, 30000);
-  setInterval(() => { if (activeTab === 'cost') loadCostTab(); }, 30_000);
-  setInterval(() => { if (activeTab === 'forecast') fetchForecast(); }, 5 * 60_000);
+  setInterval(() => { if (!document.hidden) fetchEnergyHistory(); }, 30000);
+  setInterval(() => { if (!document.hidden && activeTab === 'cost') loadCostTab(); }, 30_000);
+  setInterval(() => { if (!document.hidden && activeTab === 'forecast') fetchForecast(); }, 5 * 60_000);
 
   refreshAutomationDot();
-  setInterval(refreshAutomationDot, 3 * 60_000);
+  setInterval(() => { if (!document.hidden) refreshAutomationDot(); }, 3 * 60_000);
 
-  setInterval(checkAuth, 30000);
+  setInterval(() => { if (!document.hidden) checkAuth(); }, 30000);
 })();
 
 // ===========================================================================
