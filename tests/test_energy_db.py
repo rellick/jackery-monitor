@@ -309,11 +309,12 @@ def test_location_load_history(db):
     assert r["device_count"] == 2
 
 
-def test_fan_runtime_summary(db):
+def test_fan_runtime_summary(db, monkeypatch):
     sn = "DAIKIN-FAN-TEST"
     db.upsert_device(sn, "Daikin Thermostat", brand="daikin", device_type="thermostat", location_id="maison")
-    now = int(time.time())
-    start = (now - 25 * 60) // 60 * 60
+    now = 1700000000
+    monkeypatch.setattr(time, "time", lambda: float(now))
+    start = now - 25 * 60
 
     # Record 10 samples with equipment_status = 3 (heating)
     for i in range(10):
@@ -348,7 +349,21 @@ def test_record_metered_hourly_consumption(db):
     hour_row = next((r for r in rows if r["ts"] == hour_start), None)
     assert hour_row is not None
     assert hour_row["output_wh"] == pytest.approx(1500.0, rel=1e-2)
+    assert hour_row["metered_wh"] == pytest.approx(1500.0, rel=1e-2)
+    assert hour_row["metered_w"] == 1500
     assert hour_row["battery_temp_c"] == pytest.approx(58.5, rel=1e-2)
+
+    # Test that pre-existing live recorded telemetry (power & temp) is NOT overwritten on hourly sync
+    sample_ts = hour_start + 120  # minute 2
+    db.record_load(sn, sample_ts, power_w=4701.0, temp_c=62.4)
+    # Subsequent hourly sync for the same hour updates metered_wh/metered_w while keeping live telemetry
+    db.record_metered_hourly_consumption(sn, hour_start, wh=2000.0, water_temp_c=50.0)
+    minute_rows = db.history(sn, hours=2, bucket_s=60)
+    minute_2 = next((r for r in minute_rows if r["ts"] == sample_ts), None)
+    assert minute_2 is not None
+    assert minute_2["battery_temp_c"] == pytest.approx(62.4, rel=1e-2)  # preserved 62.4!
+    assert minute_2["output_w"] == 4701  # preserved live captured wattage!
+    assert minute_2["metered_w"] == 2000  # separate cloud metered wattage!
 
     # Test delete_device_samples
     del_count = db.delete_device_samples(sn)

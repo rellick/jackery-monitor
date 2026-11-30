@@ -267,11 +267,18 @@ async def test_sinope_classify_valve():
         "sku": "VA4220WF",
         "family": "3150",
     }
-    raw_attrs = {}
+    raw_attrs = {"motorPosition": 0, "batteryPercentNormalized": 100, "batteryVoltage": 6.9}
     formatted = client._classify_and_format_device(raw_dev, raw_attrs, "Chalet")
     assert formatted["device_type"] == "valve"
+    assert formatted["valve_status"] == "closed"
+    assert formatted["motor_position"] == 0
     assert formatted["power_w"] == 0.0
     assert formatted["is_online"] is True
+
+    # Test open motorPosition
+    formatted_open = client._classify_and_format_device(raw_dev, {"motorPosition": 100}, "Chalet")
+    assert formatted_open["valve_status"] == "open"
+    assert formatted_open["motor_position"] == 100
 
 
 @pytest.mark.asyncio
@@ -469,6 +476,311 @@ async def test_sinope_set_location_mode(monkeypatch):
     assert "/api/location/26284/mode" in captured["url"]
     assert captured["json"] == {"mode": "away"}
     assert client._cached_locations[0]["mode"] == "away"
+
+
+@pytest.mark.asyncio
+async def test_sinope_set_thermostat_setpoint_in_auto_sends_autobypass(monkeypatch):
+    import httpx
+
+    client = SinopeClient()
+    client._session_id = "test-session"
+    client._cached_telemetry["101"] = {
+        "device_sn": "sinope_101",
+        "setpoint_c": 20.0,
+        "setpoint_mode": "auto",
+        "heat_level_pct": 50,
+        "power_w": 1000.0,
+    }
+
+    captured = {}
+
+    class MockResponse:
+        def __init__(self, status_code, json_data):
+            self.status_code = status_code
+            self._json = json_data
+            self.content = b"{}"
+            self.cookies = {}
+
+        def json(self):
+            return self._json
+
+    async def mock_request(self, method, url, **kwargs):
+        captured["method"] = method
+        captured["url"] = url
+        captured["json"] = kwargs.get("json")
+        return MockResponse(200, kwargs.get("json", {}))
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", mock_request)
+
+    res = await client.set_thermostat_setpoint("sinope_101", 21.5)
+    assert res["ok"] is True
+    assert res["setpoint_c"] == 21.5
+    assert res["setpoint_mode"] == "autoBypass"
+    assert captured["json"] == {"roomSetpoint": 21.5, "setpointMode": "autoBypass"}
+    assert client._cached_telemetry["101"]["setpoint_mode"] == "autoBypass"
+
+
+@pytest.mark.asyncio
+async def test_sinope_set_thermostat_mode_resumes_schedule_and_setpoint(monkeypatch):
+    import httpx
+
+    client = SinopeClient()
+    client._session_id = "test-session"
+    client._cached_telemetry["101"] = {
+        "device_sn": "sinope_101",
+        "setpoint_c": 22.0,  # in bypass at 22.0
+        "setpoint_mode": "autoBypass",
+    }
+
+    calls = []
+
+    class MockResponse:
+        def __init__(self, status_code, json_data):
+            self.status_code = status_code
+            self._json = json_data
+            self.content = b"{}"
+            self.cookies = {}
+
+        def json(self):
+            return self._json
+
+    async def mock_request(self, method, url, **kwargs):
+        calls.append((method, url, kwargs.get("json")))
+        if method == "PUT":
+            return MockResponse(200, {"setpointMode": kwargs.get("json", {}).get("setpointMode")})
+        elif method == "GET":
+            # Return restored scheduled setpoint 20.5
+            return MockResponse(200, {"roomSetpoint": 20.5, "setpointMode": "auto"})
+        return MockResponse(404, {})
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", mock_request)
+
+    res = await client.set_thermostat_mode("101", "auto")
+    assert res["ok"] is True
+    assert res["setpoint_mode"] == "auto"
+    assert res["setpoint_c"] == 20.5
+    assert client._cached_telemetry["101"]["setpoint_mode"] == "auto"
+    assert client._cached_telemetry["101"]["setpoint_c"] == 20.5
+
+
+@pytest.mark.asyncio
+async def test_sinope_fetch_device_attributes_requested(monkeypatch):
+    import httpx
+
+    client = SinopeClient()
+    client._session_id = "test-session"
+    captured_url = []
+
+    class MockResponse:
+        def __init__(self, status_code, json_data):
+            self.status_code = status_code
+            self._json = json_data
+            self.content = b"{}"
+            self.cookies = {}
+
+        def json(self):
+            return self._json
+
+    async def mock_request(self, method, url, **kwargs):
+        captured_url.append(url)
+        return MockResponse(200, {"roomSetpoint": 20.5, "setpointMode": "auto"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", mock_request)
+
+    attrs = await client.fetch_device_attributes("101", requested_attrs=["roomSetpoint", "setpointMode"])
+    assert attrs["roomSetpoint"] == 20.5
+    assert attrs["setpointMode"] == "auto"
+    assert len(captured_url) == 1
+    assert "attributes=roomSetpoint,setpointMode" in captured_url[0]
+
+
+@pytest.mark.asyncio
+async def test_sinope_fetch_notifications(monkeypatch):
+    import httpx
+
+    client = SinopeClient()
+    client._session_id = "test-session"
+    captured = []
+
+    class MockResponse:
+        def __init__(self, status_code, json_data):
+            self.status_code = status_code
+            self._json = json_data
+            self.content = b"{}"
+            self.cookies = {}
+
+        def json(self):
+            return self._json
+
+    async def mock_request(self, method, url, **kwargs):
+        captured.append(url)
+        return MockResponse(200, {"notifications": [{"id": 1, "type": "deviceDisconnected"}]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", mock_request)
+
+    notifs = await client.fetch_notifications_for_location(54185)
+    assert len(notifs) == 1
+    assert notifs[0]["type"] == "deviceDisconnected"
+    assert "location$id=54185" in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_sinope_classify_disconnected_leak_sensor():
+    from datetime import datetime, timezone
+    client = SinopeClient()
+    raw_dev = {
+        "id": 442454,
+        "name": "Laveuse",
+        "sku": "WL4200S",
+    }
+    raw_attrs = {
+        "roomTemperature": 24.22,
+        "batteryVoltage": 2.9,
+        "waterLeakStatus": "ok",
+    }
+    recent_notif = [{
+        "type": "deviceDisconnected",
+        "date": datetime.now(timezone.utc).isoformat(),
+        "data": {
+            "deviceId": 442454,
+            "deviceName": "Laveuse",
+            "hoursOffline": "48",
+        },
+    }]
+
+    # With recent disconnection notification:
+    formatted = client._classify_and_format_device(raw_dev, raw_attrs, "Maison", notifications=recent_notif)
+    assert formatted["device_type"] == "leak_sensor"
+    assert formatted["is_disconnected"] is True
+    assert formatted["hours_offline"] == 48
+    assert formatted["is_online"] is False
+
+    # With no notifications or old notification:
+    old_notif = [{
+        "type": "deviceDisconnected",
+        "date": "2024-01-01T00:00:00Z",
+        "data": {
+            "deviceId": 442454,
+            "deviceName": "Laveuse",
+            "hoursOffline": "48",
+        },
+    }]
+    formatted_old = client._classify_and_format_device(raw_dev, raw_attrs, "Maison", notifications=old_notif)
+    assert formatted_old["is_disconnected"] is False
+    assert formatted_old["hours_offline"] is None
+    assert formatted_old["is_online"] is True
+
+    # With deleted notification:
+    del_notif = [{
+        "type": "deviceDisconnected",
+        "date": datetime.now(timezone.utc).isoformat(),
+        "status": {"deleted": True, "folder": "trash"},
+        "data": {
+            "deviceId": 442454,
+            "deviceName": "Laveuse",
+            "hoursOffline": "48",
+        },
+    }]
+    formatted_del = client._classify_and_format_device(raw_dev, raw_attrs, "Maison", notifications=del_notif)
+    assert formatted_del["is_disconnected"] is False
+
+    # With acknowledged alert:
+    client.acknowledge_alert(442454, recent_notif[0]["date"])
+    formatted_ack = client._classify_and_format_device(raw_dev, raw_attrs, "Maison", notifications=recent_notif)
+    assert formatted_ack["is_disconnected"] is False
+    assert formatted_ack["is_online"] is True
+
+
+@pytest.mark.asyncio
+async def test_sinope_set_valve_state():
+    client = SinopeClient()
+    client._cached_telemetry["567223"] = {
+        "id": 567223,
+        "device_sn": "sinope_567223",
+        "valve_status": "open",
+        "closure": 100,
+    }
+
+    class DummyResponse:
+        status_code = 200
+        content = b'{"success": true}'
+        def json(self):
+            return {"success": True}
+
+    async def mock_request(method, url, **kwargs):
+        assert method == "PUT"
+        assert "567223" in url
+        assert kwargs["json"]["motorTargetPosition"] == 0
+        return DummyResponse()
+
+    client._request_with_reauth = mock_request
+
+    res = await client.set_valve_state("sinope_567223", is_closed=True)
+    assert res["ok"] is True
+    assert res["is_closed"] is True
+    assert res["valve_status"] == "closed"
+    assert client._cached_telemetry["567223"]["valve_status"] == "closed"
+    assert client._cached_telemetry["567223"]["closure"] == 0
+    assert client._cached_telemetry["567223"]["motor_position"] == 0
+
+
+@pytest.mark.asyncio
+async def test_sinope_classify_garage_heater_controller():
+    client = SinopeClient()
+    raw_dev = {
+        "id": 1078709,
+        "name": "Garage",
+        "sku": "RM3250WF",
+        "family": "346",
+        "signature": {"model": 346},
+    }
+    # When idle: heater thermostat is satisfied (loadWattNow=0)
+    raw_attrs_idle = {
+        "loadWatt": {"value": 4869},
+        "loadWattNow": {"value": 0},
+        "onOff": "on",
+        "drStatus": {"drActive": "off"},
+        "wifiRssi": -56,
+    }
+    formatted = client._classify_and_format_device(raw_dev, raw_attrs_idle, "Maison", room_name="Garage")
+    assert formatted["device_type"] == "controller"
+    assert formatted["load_type"] == "heating"
+    assert formatted["is_water_heater"] is False
+    assert formatted["icon"] == "🔥"
+    assert formatted["power_w"] == 0.0
+    assert formatted["load_watt"] == 4869.0
+    assert formatted["is_on"] is True
+
+    # When actively heating (loadWattNow=4869)
+    raw_attrs_heating = dict(raw_attrs_idle, loadWattNow={"value": 4869})
+    heating = client._classify_and_format_device(raw_dev, raw_attrs_heating, "Maison", room_name="Garage")
+    assert heating["power_w"] == 4869.0
+    assert heating["is_water_heater"] is False
+    assert heating["icon"] == "🔥"
+
+
+@pytest.mark.asyncio
+async def test_sinope_custom_device_config_override(tmp_path, monkeypatch):
+    custom_path = tmp_path / "sinope-custom-devices.json"
+    monkeypatch.setattr("sinope_client.CUSTOM_DEVICES_PATH", custom_path)
+
+    client = SinopeClient()
+    client.set_custom_device_config(1078709, {"icon": "🚗", "load_type": "heating"})
+
+    raw_dev = {
+        "id": 1078709,
+        "name": "Garage",
+        "sku": "RM3250WF",
+        "signature": {"model": 346},
+    }
+    raw_attrs = {"loadWatt": {"value": 4869}, "loadWattNow": {"value": 0}, "onOff": "on"}
+    formatted = client._classify_and_format_device(raw_dev, raw_attrs, "Maison", room_name="Garage")
+    assert formatted["icon"] == "🚗"
+    assert formatted["load_type"] == "heating"
+    assert formatted["custom_icon"] == "🚗"
+
+
+
 
 
 

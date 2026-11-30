@@ -23,7 +23,7 @@ def test_locations_defaults_and_get():
     maison = locations.get_location("maison")
     assert maison is not None
     assert maison["name"] == "Maison"
-    assert maison["plan_id"] == "hq-tarif-d-tdt"
+    assert maison["plan_id"] == "hq-tarif-flex-d"
 
     chalet = locations.get_location("CHALET")  # case-insensitive
     assert chalet is not None
@@ -114,5 +114,23 @@ def test_independent_sinope_and_daikin_occupancy_modes():
     m_daikin_away = locations.set_occupancy_mode("maison", "away", system="daikin")
     assert m_daikin_away["daikin_occupancy_mode"] == "away"
     assert m_daikin_away["sinope_occupancy_mode"] == "away"
+
+
+def test_sync_daikin_location_mode():
+    # Maison initially home
+    m = locations.get_location("maison")
+    assert m["daikin_occupancy_mode"] == "home"
+
+    # Thermostat reports away -> syncs location
+    synced = locations.sync_daikin_location_mode("maison", "away")
+    assert synced is not None
+    assert synced["daikin_occupancy_mode"] == "away"
+    # Sinopé should remain untouched
+    assert synced["sinope_occupancy_mode"] == "home"
+
+    # Thermostat reports home -> syncs back
+    synced_home = locations.sync_daikin_location_mode("maison", "home")
+    assert synced_home["daikin_occupancy_mode"] == "home"
+
 
 

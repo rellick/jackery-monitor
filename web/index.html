@@ -20,17 +20,20 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=7" />
+  <link rel="stylesheet" href="/static/style.css?v=13" />
 </head>
 <body>
-  <!-- =============== LOGIN MODAL =============== -->
+  <!-- =============== JACKERY CLOUD MODAL (OPTIONAL / DISMISSIBLE) =============== -->
   <div id="login-overlay" class="login-overlay" hidden>
     <form id="login-form" class="login-card" autocomplete="on">
-      <div class="login-brand">
-        <span class="logo-dot"></span>
-        <h1>Vigie</h1>
+      <div class="login-brand" style="justify-content:space-between; width:100%;">
+        <div style="display:flex; align-items:center; gap:10px;">
+          <span class="logo-dot"></span>
+          <h1>Compte Jackery</h1>
+        </div>
+        <button id="login-overlay-close" class="btn btn-ghost btn-tiny" type="button" aria-label="Fermer">✕ Fermer</button>
       </div>
-      <p class="login-sub">Connectez-vous avec votre compte Jackery pour récupérer les données des batteries depuis le nuage. Vos identifiants sont chiffrés (AES-256-GCM) et stockés localement dans le volume de données — jamais transmis ailleurs qu'à Jackery.</p>
+      <p class="login-sub">Connectez votre compte infonuagique Jackery pour suivre vos batteries portatives. Vos identifiants sont chiffrés (AES-256-GCM) et stockés localement sur ce serveur.</p>
 
       <label class="field">
         <span class="field-label">Courriel</span>
@@ -50,18 +53,14 @@
 
       <div id="login-error" class="login-error" hidden></div>
 
-      <button id="login-submit" class="btn btn-primary" type="submit">Se connecter</button>
+      <button id="login-submit" class="btn btn-primary" type="submit">Connecter le compte Jackery</button>
       <p class="login-foot">Vérification auprès de Jackery avant l'enregistrement. Votre mot de passe demeure sur cet appareil.</p>
     </form>
   </div>
 
   <header class="topbar">
-    <!-- Click the brand to jump back to the Live tab and force-refresh
-         (full reload, not just route swap) so a stuck WS / stale cache
-         is the easiest "fix it" gesture on the page. Anchored at "/" so
-         middle-click and cmd-click open it in a fresh tab on Live. -->
     <a href="/" class="brand" id="brand-home"
-       title="Vigie — Retour à l'accueil (actualiser)">
+       title="Vigie — Retour à l'accueil">
       <span class="logo-dot"></span>
       <h1>Vigie</h1>
     </a>
@@ -75,76 +74,78 @@
 
     <div class="topbar-right">
       <!-- Whole-Home Live Power Pill (Hilo Meter) -->
-      <button type="button" id="topbar-hilo-pill" class="pill pill-hilo-live" hidden title="Puissance en direct (compteur Hilo / estimation) — cliquer pour Énergie &amp; Hilo">
+      <button type="button" id="topbar-hilo-pill" class="pill pill-hilo-live" hidden title="Puissance résidentielle en direct — cliquer pour ouvrir Énergie &amp; Compteur">
         <span class="hilo-bolt">⚡</span>
         <span id="topbar-hilo-watts">— W</span>
       </button>
 
-      <label id="device-picker" class="device-picker jackery-only-control" hidden>
-        <span class="dp-label">Batterie</span>
-        <select id="device-select" class="device-select"></select>
-      </label>
-      <!-- Shown while a device switch is in flight: appears the moment
-           the picker changes, disappears when the first frame of the
-           new device's data actually renders (or the fail-open window
-           expires). Pairs with body.device-switching, which dims the
-           tab content so it's obvious the numbers on screen are the
-           outgoing device's. -->
-      <span id="switch-pill" class="pill switch-pill jackery-only-control" hidden>
-        <span class="spinner" aria-hidden="true"></span>
-        <span>chargement…</span>
-      </span>
-      <span id="conn-pill" class="pill pill-conn" title="État de la connexion au serveur">
+      <span id="conn-pill" class="pill pill-conn" title="Connexion en direct au serveur Vigie">
         <span id="conn-dot" class="conn-dot"></span>
         <span id="conn-text">connexion…</span>
       </span>
-      <button id="reconnect" class="btn btn-ghost jackery-only-control" hidden title="Analyser et reconnecter">Reconnecter</button>
-      <button id="logout" class="btn btn-ghost jackery-only-control" hidden title="Se déconnecter">Déconnexion</button>
+      <button id="logout" class="btn btn-ghost btn-tiny" type="button" title="Fermer la session Vigie">Déconnexion</button>
     </div>
   </header>
 
   <main>
-    <!-- Primary 6-Tab Navigation (Task & Intent Driven) -->
-    <nav class="tabs primary-tabs" id="primary-tabs-nav" aria-label="Navigation principale">
-      <button class="primary-tab on" data-primary="home" type="button">🏠 Accueil</button>
-      <button class="primary-tab" data-primary="climate" type="button">🌡️ Climat &amp; Confort</button>
-      <button class="primary-tab" data-primary="energy-hub" type="button">⚡ Énergie &amp; Hilo</button>
-      <button class="primary-tab" data-primary="devices-hub" type="button">🔌 Appareils &amp; Batteries</button>
-      <button class="primary-tab" data-primary="automation-hub" type="button">🤖 Automatisation &amp; Horaires<span id="tab-automation-dot" class="tab-dot" hidden title="Nouvelles recommandations IA en attente"></span></button>
-      <button class="primary-tab" data-primary="settings-hub" type="button">⚙️ Paramètres &amp; Journaux</button>
-    </nav>
+    <!-- Primary Navigation (Task & Intent Driven) -->
+    <div class="primary-tabs-scroll-wrap">
+      <nav class="tabs primary-tabs" id="primary-tabs-nav" aria-label="Navigation principale">
+        <button class="primary-tab on" data-primary="home" type="button">🏠 Accueil</button>
+        <button class="primary-tab" data-primary="climate" type="button">🌡️ Climat &amp; Air</button>
+        <button class="primary-tab" data-primary="protection" type="button">🛡️ Eau &amp; Fuites<span id="tab-protection-badge" class="tab-badge-alert" hidden title="Alerte de fuite ou appareil déconnecté">!</span></button>
+        <button class="primary-tab" data-primary="energy-hub" type="button">⚡ Énergie &amp; Batteries</button>
+        <button class="primary-tab" data-primary="devices-hub" type="button">🔌 Appareils &amp; VÉ</button>
+        <button class="primary-tab" data-primary="automation-hub" type="button">🤖 Horaires &amp; Règles<span id="tab-automation-dot" class="tab-dot" hidden title="Nouvelles recommandations ou alertes d'automatisation"></span></button>
+        <button class="primary-tab" data-primary="settings-hub" type="button">⚙️ Paramètres</button>
+      </nav>
+    </div>
 
-    <!-- Context Sub-Navigation Bar (Dynamically shown for Climate, Energy, Devices, Settings) -->
+    <!-- Context Sub-Navigation Bar (Dynamically shown for Climate, Energy, Devices) -->
     <div id="context-subnav-wrap" class="context-subnav-wrap" hidden>
       <!-- Climate Sub-tabs -->
       <div class="context-subtabs" data-subnav-for="climate" hidden>
-        <button type="button" class="context-subtab on" data-subtab="climate-all">🌡️ Vue d'ensemble climat</button>
-        <button type="button" class="context-subtab" data-subtab="sinope">🔥 Thermostats &amp; Zones Sinopé</button>
-        <button type="button" class="context-subtab" data-subtab="daikin">❄️ Thermopompe Daikin</button>
-        <button type="button" class="context-subtab" data-subtab="midea">💧 Déshumidificateurs Danby</button>
+        <button type="button" class="context-subtab on" data-subtab="climate-all">🌡️ Vue d'ensemble</button>
+        <button type="button" class="context-subtab" data-subtab="sinope">🔥 Plinthes &amp; Chauffage</button>
+        <button type="button" class="context-subtab" data-subtab="daikin">❄️ Thermopompe</button>
+        <button type="button" class="context-subtab" data-subtab="midea">💧 Déshumidificateurs</button>
+        <button type="button" class="context-subtab" data-subtab="airthings">🌬️ Qualité de l'air &amp; Radon</button>
       </div>
 
-      <!-- Energy & Hilo Sub-tabs -->
+      <!-- Energy & Batteries Sub-tabs -->
       <div class="context-subtabs" data-subnav-for="energy-hub" hidden>
-        <button type="button" class="context-subtab on" data-subtab="hilo">⚡ Hilo &amp; Puissance résidentielle</button>
-        <button type="button" class="context-subtab" data-subtab="energy">🔋 Historique d'énergie Jackery</button>
-        <button type="button" class="context-subtab" data-subtab="cost">💰 Coûts &amp; Tarifs</button>
-        <button type="button" class="context-subtab" data-subtab="forecast">☀️ Prévisions solaires</button>
+        <button type="button" class="context-subtab on" data-subtab="hilo">⚡ Compteur Hydro-Québec &amp; Répartition</button>
+        <button type="button" class="context-subtab" data-subtab="live">🔋 Batteries &amp; Solaire</button>
       </div>
 
-      <!-- Devices & Batteries Sub-tabs -->
+      <!-- Devices & EV Sub-tabs -->
       <div class="context-subtabs" data-subnav-for="devices-hub" hidden>
-        <button type="button" class="context-subtab on" data-subtab="live">🔋 Batteries Jackery (En direct)</button>
-        <button type="button" class="context-subtab" data-subtab="tesla">🚗 Tesla &amp; Bornes VÉ</button>
-        <button type="button" class="context-subtab" data-subtab="thinq">🧺 Électroménagers LG ThinQ</button>
-        <button type="button" class="context-subtab" data-subtab="kasa">🔌 Prises &amp; Interrupteurs Kasa</button>
-        <button type="button" class="context-subtab" data-subtab="device">🛠️ Matériel &amp; Config Jackery</button>
+        <button type="button" class="context-subtab on" data-subtab="tesla">🚗 Véhicule &amp; Bornes VÉ</button>
+        <button type="button" class="context-subtab" data-subtab="thinq">🧺 Électroménagers</button>
+        <button type="button" class="context-subtab" data-subtab="kasa">🔌 Prises, Interrupteurs &amp; Garage</button>
       </div>
+    </div>
 
-      <!-- Settings & Logs Sub-tabs -->
-      <div class="context-subtabs" data-subnav-for="settings-hub" hidden>
-        <button type="button" class="context-subtab on" data-subtab="settings">⚙️ Paramètres &amp; Intégrations</button>
-        <button type="button" class="context-subtab" data-subtab="logs">📋 Journaux &amp; Diagnostics</button>
+    <!-- Cohesive Jackery Batteries Toolbar & Sub-views (shown whenever viewing any Jackery battery tab) -->
+    <div id="jackery-context-bar" class="jackery-context-bar card" hidden>
+      <div class="jackery-subtabs" role="tablist" aria-label="Vues Batteries Jackery">
+        <button type="button" class="jackery-subtab on" data-jtab="live">⚡ En direct</button>
+        <button type="button" class="jackery-subtab" data-jtab="energy">📊 Historique</button>
+        <button type="button" class="jackery-subtab" data-jtab="cost">💰 Arbitrage &amp; Coûts</button>
+        <button type="button" class="jackery-subtab" data-jtab="forecast">☀️ Prévisions solaires</button>
+        <button type="button" class="jackery-subtab" data-jtab="device">🛠️ Réglages batterie</button>
+      </div>
+      <div class="jackery-bar-controls">
+        <label id="device-picker" class="device-picker" hidden>
+          <span class="dp-label">Batterie</span>
+          <select id="device-select" class="device-select"></select>
+        </label>
+        <span id="switch-pill" class="pill switch-pill" hidden>
+          <span class="spinner" aria-hidden="true"></span>
+          <span>chargement…</span>
+        </span>
+        <span id="jackery-bridge-pill" class="pill pill-source" hidden>—</span>
+        <button id="reconnect" class="btn btn-ghost btn-tiny" type="button" title="Relancer la connexion au pont Jackery">🔄 Reconnecter</button>
       </div>
     </div>
 
@@ -152,14 +153,17 @@
     <nav class="tabs" hidden aria-hidden="true">
       <button class="tab" data-tab="home">Accueil</button>
       <button class="tab" data-tab="climate-all">Climat</button>
+      <button class="tab" data-tab="protection">Protection</button>
       <button class="tab" data-tab="live">En direct</button>
       <button class="tab" data-tab="sinope">Sinopé</button>
       <button class="tab" data-tab="daikin">Daikin</button>
       <button class="tab" data-tab="hilo">Hilo</button>
       <button class="tab" data-tab="thinq">ThinQ</button>
       <button class="tab" data-tab="midea">Danby</button>
+      <button class="tab" data-tab="airthings">Airthings</button>
       <button class="tab" data-tab="tesla">Tesla</button>
       <button class="tab" data-tab="kasa">Kasa</button>
+      <button class="tab" data-tab="wemo">WeMo</button>
       <button class="tab" data-tab="energy">Énergie</button>
       <button class="tab" data-tab="cost">Coûts</button>
       <button class="tab" data-tab="forecast">Prévisions</button>
@@ -177,26 +181,26 @@
       <!-- Per-House Status & Home/Away Control Cards (Maison & Chalet) -->
       <div id="home-houses-strip" class="home-houses-grid"></div>
 
-      <!-- Quick Climate & Humidity Control Section (Thermostats & Dehumidifiers Front-and-Center) -->
+      <!-- Quick Climate, Humidity & Air Summary (No per-room baseboard sprawl) -->
       <section class="card home-section-card">
         <div class="card-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
           <div>
-            <h2 style="font-size:16px; margin:0;">🌡️ Climat &amp; Déshumidificateurs — Contrôle rapide</h2>
-            <p class="hint" style="margin:2px 0 0; font-size:12px;">Ajustez les thermopompes, déshumidificateurs et plinthes chauffantes par pas de 0,5 °C</p>
+            <h2 style="font-size:16px; margin:0;">🌡️ Climat, Humidité &amp; Qualité de l'air</h2>
+            <p class="hint" style="margin:2px 0 0; font-size:12px;">Thermopompes, déshumidificateurs, qualité de l'air et bilan global du chauffage par résidence</p>
           </div>
           <div style="display:flex; gap:8px; align-items:center;">
-            <button type="button" class="btn btn-ghost btn-tiny" onclick="switchTab('climate-all')">Ouvrir la vue Climat complète &rarr;</button>
+            <button type="button" class="btn btn-ghost btn-tiny" onclick="switchTab('climate-all')">Ajuster les pièces &amp; le climat &rarr;</button>
           </div>
         </div>
         <div id="home-climate-overview" class="home-climate-overview"></div>
       </section>
 
       <!-- Whole-Home Energy, EV & Active Appliances Summary -->
-      <div class="grid home-bottom-grid" style="grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 18px; margin-top: 18px;">
+      <div class="grid home-bottom-grid">
         <section class="card home-section-card">
           <div class="card-header" style="display:flex; justify-content:space-between; align-items:center;">
-            <h2 style="font-size:15px; margin:0;">⚡ Puissance résidentielle &amp; Hilo</h2>
-            <button type="button" class="btn btn-ghost btn-tiny" onclick="switchTab('hilo')">Détails &rarr;</button>
+            <h2 style="font-size:15px; margin:0;">⚡ Compteur Hydro-Québec &amp; Hilo</h2>
+            <button type="button" class="btn btn-ghost btn-tiny" onclick="switchTab('hilo')">Répartition complète &rarr;</button>
           </div>
           <div id="home-energy-summary" style="margin-top:10px;"></div>
         </section>
@@ -204,7 +208,7 @@
         <section class="card home-section-card">
           <div class="card-header" style="display:flex; justify-content:space-between; align-items:center;">
             <h2 style="font-size:15px; margin:0;">🔌 Électroménagers, VÉ &amp; Batteries</h2>
-            <button type="button" class="btn btn-ghost btn-tiny" onclick="switchTab('live')">Tous les appareils &rarr;</button>
+            <button type="button" class="btn btn-ghost btn-tiny" onclick="switchTab('tesla')">Voir les appareils &rarr;</button>
           </div>
           <div id="home-active-devices-summary" style="margin-top:10px;"></div>
         </section>
@@ -217,6 +221,59 @@
       <div id="climate-all-houses-bar" class="home-houses-grid" style="margin-bottom:18px;"></div>
       <!-- Unified stacked sections: Daikin Heat Pumps + Danby Dehumidifiers + Sinopé Thermostats -->
       <div id="climate-all-container"></div>
+    </section>
+
+    <!-- ============== WATER PROTECTION TAB ============== -->
+    <section id="tab-protection" class="tab-panel" hidden>
+      <!-- Sub-header: Per-House Status, Controls & Filter Pills -->
+      <div class="protection-header-wrap card" style="padding:16px 20px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+          <div>
+            <h2 style="font-size:18px; margin:0; display:flex; align-items:center; gap:8px;">
+              <span>🛡️ Protection contre les dégâts d'eau</span>
+              <span id="protection-status-chip" class="protection-status-chip ok">Surveillance active</span>
+            </h2>
+            <p class="hint" style="margin:4px 0 0; font-size:12.5px;">
+              Surveillance continue des fuites d'eau Sinopé Sedna, valves d'arrêt motorisées et santé des sondes de gel.
+            </p>
+          </div>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <!-- Location Filter Pills (hidden via CSS in favor of global topbar) -->
+            <div class="sinope-loc-pills" id="protection-loc-pills">
+              <button type="button" class="sinope-loc-pill protection-loc-pill on" data-loc="all">Tous les lieux</button>
+              <button type="button" class="sinope-loc-pill protection-loc-pill" data-loc="maison">🏠 Maison</button>
+              <button type="button" class="sinope-loc-pill protection-loc-pill" data-loc="chalet">🌲 Chalet</button>
+            </div>
+            <button type="button" class="btn btn-ghost btn-tiny" id="protection-poll-btn" onclick="pollProtectionDevices()" title="Synchroniser les données Neviweb">
+              🔄 Actualiser
+            </button>
+          </div>
+        </div>
+
+        <!-- Filter Sub-Pills (Type filtering) -->
+        <div class="protection-filter-row" style="margin-top:14px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; border-top:1px solid var(--border-soft); padding-top:12px;">
+          <span class="hint" style="font-size:11.5px; font-weight:600; text-transform:uppercase; letter-spacing:0.5px;">Afficher :</span>
+          <div class="protection-filter-pills" id="protection-view-pills">
+            <button type="button" class="btn-filter-pill on" data-pview="all">Tous (<span id="count-pview-all">0</span>)</button>
+            <button type="button" class="btn-filter-pill" data-pview="valves">🛡️ Valves d'arrêt (<span id="count-pview-valves">0</span>)</button>
+            <button type="button" class="btn-filter-pill" data-pview="sensors">💧 Détecteurs de fuite (<span id="count-pview-sensors">0</span>)</button>
+            <button type="button" class="btn-filter-pill" data-pview="issues">⚠️ Alertes &amp; Déconnexions (<span id="count-pview-issues">0</span>)</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Urgent Water Alerts Container -->
+      <div id="protection-alerts-container" hidden></div>
+
+      <!-- KPI Summary Cards Grid -->
+      <div class="protection-kpis-grid" id="protection-kpis-container">
+        <!-- Rendered via JS -->
+      </div>
+
+      <!-- Main Devices List / Groups -->
+      <div id="protection-devices-container">
+        <!-- Rendered via JS -->
+      </div>
     </section>
 
     <!-- ============== LIVE TAB ============== -->
@@ -377,14 +434,14 @@
 
       <section class="card">
         <div class="card-header">
-          <h2>Alimentation &amp; Sorties</h2>
-          <span class="hint">Cliquer pour basculer</span>
+          <h2>État des sorties &amp; Commandes</h2>
+          <span class="hint">Sorties lues en direct · prises de contrôle cliquables</span>
         </div>
         <div class="switches">
-          <button class="switch" data-port="ac" type="button"><span class="sw-label">CA (AC)</span><span class="sw-state" id="sw-ac">—</span></button>
-          <button class="switch" data-port="dc" type="button"><span class="sw-label">CC (DC)</span><span class="sw-state" id="sw-dc">—</span></button>
-          <button class="switch" data-port="usb" type="button"><span class="sw-label">USB</span><span class="sw-state" id="sw-usb">—</span></button>
-          <button class="switch" data-port="car" type="button"><span class="sw-label">Auto 12V</span><span class="sw-state" id="sw-car">—</span></button>
+          <button class="switch port-readonly" data-port="ac" type="button" title="État de sortie CA lu depuis la batterie"><span class="sw-label">CA (AC)</span><span class="sw-state" id="sw-ac">—</span></button>
+          <button class="switch port-readonly" data-port="dc" type="button" title="État de sortie CC lu depuis la batterie"><span class="sw-label">CC (DC)</span><span class="sw-state" id="sw-dc">—</span></button>
+          <button class="switch port-readonly" data-port="usb" type="button" title="État des ports USB lu depuis la batterie"><span class="sw-label">USB</span><span class="sw-state" id="sw-usb">—</span></button>
+          <button class="switch port-readonly" data-port="car" type="button" title="État de sortie 12 V lu depuis la batterie"><span class="sw-label">Auto 12V</span><span class="sw-state" id="sw-car">—</span></button>
           <button class="switch" id="ac-charge-toggle" type="button" hidden>
             <span class="sw-label">Charge CA</span>
             <span class="sw-state" id="ac-charge-state">—</span>
@@ -489,6 +546,9 @@
           <span class="kpi-sub" id="sinope-kpi-water-sub">Valves &amp; détecteurs de fuite</span>
         </div>
       </div>
+
+      <!-- Urgent alerts banner for water protection & disconnections -->
+      <div id="sinope-alerts-container" class="sinope-alerts-container" hidden></div>
 
       <!-- Main device containers (dynamically rendered) -->
       <div id="sinope-devices-container"></div>
@@ -769,6 +829,108 @@
       </div>
     </section>
 
+    <!-- ============== AIRTHINGS RADON & IAQ TAB ============== -->
+    <section id="tab-airthings" class="tab-panel" hidden>
+      <!-- Toolbar: Location filter, Unit toggle & Poll button -->
+      <div class="thinq-toolbar airthings-toolbar">
+        <div class="thinq-loc-pills airthings-loc-pills" id="airthings-loc-pills">
+          <button type="button" class="thinq-loc-pill airthings-loc-pill on" data-loc="all">Tous les lieux</button>
+          <button type="button" class="thinq-loc-pill airthings-loc-pill" data-loc="maison">Maison</button>
+          <button type="button" class="thinq-loc-pill airthings-loc-pill" data-loc="chalet">Chalet</button>
+        </div>
+        <div class="thinq-toolbar-actions" style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <div class="range-picker" id="airthings-unit-picker" role="tablist" title="Unité d'affichage du radon">
+            <button type="button" class="range-btn on" data-radon-unit="bq">Bq/m³ (Canada)</button>
+            <button type="button" class="range-btn" data-radon-unit="pci">pCi/L (US)</button>
+          </div>
+          <span id="airthings-last-poll-time" class="hint" style="font-size:12px">Dernière mise à jour : —</span>
+          <button id="airthings-tab-poll-btn" class="btn btn-ghost btn-tiny" type="button" title="Actualiser les capteurs Airthings maintenant">
+            <span class="poll-icon">🔄</span> Actualiser
+          </button>
+          <button id="airthings-daikin-rules-btn" class="btn btn-ghost btn-tiny" type="button" title="Configurer les règles de ventilation Daikin selon le niveau de radon">
+            ❄️ Règles Ventilation Daikin
+          </button>
+        </div>
+      </div>
+
+      <!-- KPI Summary Cards -->
+      <div class="grid thinq-kpis-grid airthings-kpis-grid">
+        <div class="card kpi-card" id="airthings-kpi-st-card">
+          <span class="kpi-label">Radon (Court terme / 24h)</span>
+          <div class="kpi-value"><span id="airthings-kpi-radon-st">—</span></div>
+          <span class="kpi-sub" id="airthings-kpi-radon-st-sub">Moyenne 24 h</span>
+        </div>
+        <div class="card kpi-card" id="airthings-kpi-lt-card">
+          <span class="kpi-label">Radon (Long terme)</span>
+          <div class="kpi-value"><span id="airthings-kpi-radon-lt">—</span></div>
+          <span class="kpi-sub" id="airthings-kpi-radon-lt-sub">Moyenne cumulative</span>
+        </div>
+        <div class="card kpi-card" id="airthings-kpi-status-card">
+          <span class="kpi-label">Seuil Santé Canada</span>
+          <div class="kpi-value"><span id="airthings-kpi-status">—</span></div>
+          <span class="kpi-sub" id="airthings-kpi-status-sub">Bon &lt; 100 · Modéré 100–199 · Action ≥ 200 Bq/m³</span>
+        </div>
+        <div class="card kpi-card">
+          <span class="kpi-label">CO₂ &amp; COV / Air intérieur</span>
+          <div class="kpi-value"><span id="airthings-kpi-iaq">—</span></div>
+          <span class="kpi-sub" id="airthings-kpi-iaq-sub">Température &amp; Humidité</span>
+        </div>
+      </div>
+
+      <!-- Empty state if no Airthings devices configured -->
+      <div id="airthings-empty" class="thinq-empty card" hidden style="text-align: center; padding: 48px 24px; margin-top: 16px;">
+        <div style="font-size: 48px; margin-bottom: 12px;">☢️ 🌬️ 🛡️</div>
+        <h2 style="margin: 0 0 8px 0; font-size: 20px;">Aucun moniteur Airthings connecté</h2>
+        <p class="hint" style="max-width: 560px; margin: 0 auto 20px auto; font-size: 14px; line-height: 1.5;">
+          Connectez votre compte Airthings Cloud (Client ID &amp; Client Secret depuis <code>dashboard.airthings.com/integrations/api-integration</code>) pour suivre le radon en temps réel (Bq/m³ et pCi/L), le CO₂, les COV, l'humidité et déclencher automatiquement la ventilation de votre thermopompe Daikin lorsque le radon augmente.
+        </p>
+        <button id="airthings-go-settings-btn" class="btn btn-primary" type="button">Configurer Airthings Cloud API</button>
+      </div>
+
+      <!-- Airthings Devices Cards Container -->
+      <div id="airthings-devices-container" class="grid responsive-cards-grid">
+        <!-- Dynamically rendered Airthings device cards -->
+      </div>
+
+      <!-- Historical Radon & IAQ Chart Card -->
+      <section class="card" id="airthings-history-card" hidden style="margin-top: 16px;">
+        <div class="card-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <h2 style="margin:0;">📈 Historique Radon, Humidité &amp; Qualité de l'air</h2>
+            <select id="airthings-history-device-select" class="device-select" style="min-width:180px;"></select>
+          </div>
+          <div class="range-picker" id="airthings-history-range" role="tablist">
+            <button type="button" class="range-btn" data-hours="6">6h</button>
+            <button type="button" class="range-btn on" data-hours="24">24h</button>
+            <button type="button" class="range-btn" data-hours="168">7j</button>
+            <button type="button" class="range-btn" data-hours="720">30j</button>
+            <button type="button" class="range-btn" data-hours="2160">90j</button>
+          </div>
+        </div>
+        <div style="margin-top:8px; margin-bottom:4px; font-size:12px; font-weight:600; color:var(--text-dim, #94a3b8);">
+          ☢️ Radon court terme (24 h) vs long terme
+        </div>
+        <canvas id="chart-airthings-history" class="chart chart-tall"></canvas>
+        <div class="legend" style="margin-top:8px; display:flex; gap:16px; flex-wrap:wrap; font-size:12px;">
+          <span><i style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#ef4444;margin-right:5px;"></i>Radon court terme (24 h)</span>
+          <span><i style="display:inline-block;width:10px;height:10px;border-radius:50%;background:#f59e0b;margin-right:5px;"></i>Radon long terme</span>
+          <span><i style="display:inline-block;width:10px;height:2px;background:#ef4444;margin-right:5px;vertical-align:middle;"></i>Seuil Santé Canada (200 Bq/m³)</span>
+        </div>
+
+        <div style="margin-top:18px; padding-top:14px; border-top:1px solid var(--border-soft, #222938);">
+          <div style="margin-bottom:6px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+            <span style="font-size:12px; font-weight:600; color:var(--text-dim, #94a3b8);">💧 Historique du taux d'humidité intérieure &amp; température (Airthings)</span>
+            <div style="display:flex; gap:14px; flex-wrap:wrap; font-size:11.5px; color:var(--text-dim, #94a3b8);">
+              <span><i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#38bdf8;margin-right:4px;"></i>Humidité (%)</span>
+              <span><i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#f97316;margin-right:4px;"></i>Température</span>
+              <span><i style="display:inline-block;width:10px;height:8px;border-radius:2px;background:rgba(34,197,94,0.18);border:1px solid rgba(34,197,94,0.4);margin-right:4px;vertical-align:middle;"></i>Zone confort (30–55 %)</span>
+            </div>
+          </div>
+          <canvas id="chart-airthings-humidity" class="chart"></canvas>
+        </div>
+      </section>
+    </section>
+
     <!-- ============== TESLA & EV CHARGERS TAB ============== -->
     <section id="tab-tesla" class="tab-panel" hidden>
       <!-- Toolbar: Location filter & Poll button -->
@@ -821,36 +983,111 @@
       </div>
 
       <!-- Tesla devices container -->
-      <div id="tesla-devices-container" class="grid" style="grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; margin-top: 16px;">
+      <div id="tesla-devices-container" class="grid responsive-cards-grid">
         <!-- Dynamically rendered Wall Connector & Model Y cards -->
       </div>
     </section>
 
-    <!-- ============== KASA SMART DEVICES TAB ============== -->
+    <!-- ============== UNIFIED SMART PLUGS & SWITCHES TAB (KASA + WEMO) ============== -->
     <section id="tab-kasa" class="tab-panel" hidden>
-      <!-- Toolbar: Location filter, Device type filter & Actions -->
+      <!-- Toolbar: Type / Brand filter & Actions -->
       <div class="thinq-toolbar kasa-toolbar">
         <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
-          <!-- Location pills -->
+          <!-- Location pills (hidden via CSS in favor of global topbar) -->
           <div class="thinq-loc-pills kasa-loc-pills" id="kasa-loc-pills">
             <button type="button" class="thinq-loc-pill kasa-loc-pill on" data-loc="all">Tous les lieux</button>
             <button type="button" class="thinq-loc-pill kasa-loc-pill" data-loc="maison">Maison</button>
             <button type="button" class="thinq-loc-pill kasa-loc-pill" data-loc="chalet">Chalet</button>
           </div>
-          <!-- Type filter pills -->
-          <div class="thinq-loc-pills kasa-type-pills" id="kasa-type-pills" style="margin-left:4px;">
-            <button type="button" class="thinq-loc-pill kasa-type-pill on" data-type="all">Tous les types</button>
-            <button type="button" class="thinq-loc-pill kasa-type-pill" data-type="switch">🔘 Interrupteurs &amp; Gradateurs</button>
+          <!-- Type & Brand filter pills -->
+          <div class="thinq-loc-pills kasa-type-pills" id="kasa-type-pills">
+            <button type="button" class="thinq-loc-pill kasa-type-pill on" data-type="all">Tous</button>
             <button type="button" class="thinq-loc-pill kasa-type-pill" data-type="plug">🔌 Prises intelligentes</button>
+            <button type="button" class="thinq-loc-pill kasa-type-pill" data-type="switch">🔘 Interrupteurs &amp; Gradateurs</button>
+            <button type="button" class="thinq-loc-pill kasa-type-pill" data-type="garage">🚪 Portes de garage</button>
+            <button type="button" class="thinq-loc-pill kasa-type-pill" data-type="kasa-only">Kasa</button>
+            <button type="button" class="thinq-loc-pill kasa-type-pill" data-type="wemo-only">WeMo</button>
           </div>
         </div>
         <div class="thinq-toolbar-actions">
-          <span id="kasa-last-poll-time" class="hint" style="font-size:12px">Dernière mise à jour : —</span>
-          <button id="kasa-tab-poll-btn" class="btn btn-ghost btn-tiny" title="Balayer le réseau local et interroger les appareils Kasa">
+          <span id="kasa-last-poll-time" class="hint" style="font-size:12px">Synchronisation automatique</span>
+          <button id="kasa-tab-poll-btn" class="btn btn-ghost btn-tiny" title="Actualiser les prises Kasa, WeMo et les portes de garage myQ">
+            <span class="poll-icon">🔄</span> Rechercher &amp; Actualiser
+          </button>
+          <button id="kasa-tab-add-btn" class="btn btn-ghost btn-tiny" type="button" title="Ajouter ou configurer un appareil TP-Link Kasa">
+            + Kasa
+          </button>
+          <button id="wemo-tab-add-inline-btn" class="btn btn-ghost btn-tiny" type="button" title="Ajouter ou configurer une prise Belkin WeMo">
+            + WeMo
+          </button>
+          <button id="myq-tab-add-inline-btn" class="btn btn-ghost btn-tiny" type="button" title="Ajouter ou configurer une porte de garage myQ">
+            + Garage myQ
+          </button>
+        </div>
+      </div>
+
+      <!-- KPI Summary Cards (Unified Kasa + WeMo, filtered by global location) -->
+      <div class="grid thinq-kpis-grid kasa-kpis-grid">
+        <div class="card kpi-card">
+          <span class="kpi-label">Appareils détectés</span>
+          <div class="kpi-value"><span id="kasa-kpi-total">—</span></div>
+          <span class="kpi-sub" id="kasa-kpi-total-sub">Kasa &amp; WeMo sur ce lieu</span>
+        </div>
+        <div class="card kpi-card">
+          <span class="kpi-label">Appareils allumés</span>
+          <div class="kpi-value"><span id="kasa-kpi-active">—</span></div>
+          <span class="kpi-sub" id="kasa-kpi-active-sub">Actuellement en marche</span>
+        </div>
+        <div class="card kpi-card">
+          <span class="kpi-label">Interrupteurs &amp; Prises</span>
+          <div class="kpi-value"><span id="kasa-kpi-switches">—</span></div>
+          <span class="kpi-sub" id="kasa-kpi-switches-sub">Répartition par type</span>
+        </div>
+        <div class="card kpi-card">
+          <span class="kpi-label">Puissance mesurée / est.</span>
+          <div class="kpi-value"><span id="kasa-kpi-plugs">—</span></div>
+          <span class="kpi-sub" id="kasa-kpi-plugs-sub">Appel de puissance total</span>
+        </div>
+      </div>
+
+      <!-- Empty state if no Kasa, WeMo, or myQ devices configured/found -->
+      <div id="kasa-empty" class="thinq-empty card" hidden style="text-align: center; padding: 48px 24px; margin-top: 16px;">
+        <div style="font-size: 48px; margin-bottom: 12px;">🔌 🔘 🚪</div>
+        <h2 style="margin: 0 0 8px 0; font-size: 20px;">Aucune prise, interrupteur ou porte de garage détecté</h2>
+        <p class="hint" style="max-width: 560px; margin: 0 auto 20px auto; font-size: 14px; line-height: 1.5;">
+          Recherchez sur votre réseau local pour découvrir vos prises et interrupteurs TP-Link Kasa et Belkin WeMo, ou ajoutez vos portes de garage myQ dans Paramètres &rarr; Intégrations.
+        </p>
+        <div style="display:flex; justify-content:center; gap:10px; flex-wrap:wrap;">
+          <button id="kasa-empty-scan-btn" class="btn btn-primary" type="button">Rechercher sur le réseau</button>
+          <button id="myq-empty-add-btn" class="btn btn-ghost" type="button">+ Porte de garage myQ</button>
+          <button id="kasa-go-settings-btn" class="btn btn-ghost" type="button">Configurer dans Paramètres</button>
+        </div>
+      </div>
+
+      <!-- Unified Kasa + WeMo devices container -->
+      <div id="kasa-devices-container" class="grid responsive-cards-grid">
+        <!-- Dynamically rendered Kasa & WeMo device cards -->
+      </div>
+    </section>
+
+    <!-- ============== BELKIN WEMO SMART PLUGS TAB ============== -->
+    <section id="tab-wemo" class="tab-panel" hidden>
+      <!-- Toolbar: Location filter & Actions -->
+      <div class="thinq-toolbar kasa-toolbar">
+        <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+          <div class="thinq-loc-pills wemo-loc-pills" id="wemo-loc-pills">
+            <button type="button" class="thinq-loc-pill wemo-loc-pill on" data-loc="all">Tous les lieux</button>
+            <button type="button" class="thinq-loc-pill wemo-loc-pill" data-loc="maison">Maison</button>
+            <button type="button" class="thinq-loc-pill wemo-loc-pill" data-loc="chalet">Chalet</button>
+          </div>
+        </div>
+        <div class="thinq-toolbar-actions">
+          <span id="wemo-last-poll-time" class="hint" style="font-size:12px">Dernière mise à jour : —</span>
+          <button id="wemo-tab-poll-btn" class="btn btn-ghost btn-tiny" title="Découvrir les prises WeMo via SSDP et actualiser leur état local">
             <span class="poll-icon">🔄</span> Balayer &amp; Actualiser
           </button>
-          <button id="kasa-tab-add-btn" class="btn btn-primary btn-tiny" type="button" title="Ajouter un appareil dans les Paramètres">
-            + Ajouter un appareil
+          <button id="wemo-tab-add-btn" class="btn btn-primary btn-tiny" type="button" title="Ajouter ou configurer une prise WeMo dans les Paramètres">
+            + Ajouter une prise
           </button>
         </div>
       </div>
@@ -858,43 +1095,42 @@
       <!-- KPI Summary Cards -->
       <div class="grid thinq-kpis-grid kasa-kpis-grid">
         <div class="card kpi-card">
-          <span class="kpi-label">Total d'appareils</span>
-          <div class="kpi-value"><span id="kasa-kpi-total">—</span></div>
-          <span class="kpi-sub" id="kasa-kpi-total-sub">Enregistrés &amp; découverts</span>
+          <span class="kpi-label">Total de prises WeMo</span>
+          <div class="kpi-value"><span id="wemo-kpi-total">—</span></div>
+          <span class="kpi-sub">Contrôle local UPnP (sans nuage)</span>
         </div>
         <div class="card kpi-card">
-          <span class="kpi-label">Appareils actifs</span>
-          <div class="kpi-value"><span id="kasa-kpi-active">—</span></div>
-          <span class="kpi-sub" id="kasa-kpi-active-sub">Actuellement allumés</span>
+          <span class="kpi-label">Prises actives</span>
+          <div class="kpi-value"><span id="wemo-kpi-active">—</span></div>
+          <span class="kpi-sub">Actuellement allumées</span>
         </div>
         <div class="card kpi-card">
-          <span class="kpi-label">Interrupteurs intelligents</span>
-          <div class="kpi-value"><span id="kasa-kpi-switches">—</span></div>
-          <span class="kpi-sub" id="kasa-kpi-switches-sub">Interrupteurs muraux &amp; gradateurs</span>
+          <span class="kpi-label">En ligne</span>
+          <div class="kpi-value"><span id="wemo-kpi-online">—</span></div>
+          <span class="kpi-sub">Joignables sur le réseau local</span>
         </div>
         <div class="card kpi-card">
-          <span class="kpi-label">Prises intelligentes</span>
-          <div class="kpi-value"><span id="kasa-kpi-plugs">—</span></div>
-          <span class="kpi-sub" id="kasa-kpi-plugs-sub">Prises électriques</span>
+          <span class="kpi-label">Puissance estimée</span>
+          <div class="kpi-value"><span id="wemo-kpi-power">—</span></div>
+          <span class="kpi-sub">Basée sur les watts configurés</span>
         </div>
       </div>
 
-      <!-- Empty state if no devices configured/found -->
-      <div id="kasa-empty" class="thinq-empty card" hidden style="text-align: center; padding: 48px 24px; margin-top: 16px;">
-        <div style="font-size: 48px; margin-bottom: 12px;">🔌 💡 🔘</div>
-        <h2 style="margin: 0 0 8px 0; font-size: 20px;">Aucun appareil Kasa détecté</h2>
-        <p class="hint" style="max-width: 520px; margin: 0 auto 20px auto; font-size: 14px; line-height: 1.5;">
-          Balayez votre réseau local pour découvrir vos prises et interrupteurs intelligents TP-Link Kasa, ou gérez vos identifiants dans Paramètres &rarr; Intégrations.
+      <!-- Empty state -->
+      <div id="wemo-empty" class="thinq-empty card" hidden style="text-align: center; padding: 48px 24px; margin-top: 16px;">
+        <div style="font-size: 48px; margin-bottom: 12px;">🔌</div>
+        <h2 style="margin: 0 0 8px 0; font-size: 20px;">Aucune prise WeMo détectée</h2>
+        <p class="hint" style="max-width: 540px; margin: 0 auto 20px auto; font-size: 14px; line-height: 1.5;">
+          Vigie découvre et contrôle vos prises Belkin WeMo (ex. F7C063 Mini) directement sur votre réseau local via UPnP/SOAP — aucun nuage ni application Belkin requis.
         </p>
         <div style="display:flex; justify-content:center; gap:10px;">
-          <button id="kasa-empty-scan-btn" class="btn btn-primary" type="button">Balayer le réseau maintenant</button>
-          <button id="kasa-go-settings-btn" class="btn btn-ghost" type="button">Configurer dans les Paramètres</button>
+          <button id="wemo-empty-scan-btn" class="btn btn-primary" type="button">Balayer le réseau maintenant</button>
+          <button id="wemo-go-settings-btn" class="btn btn-ghost" type="button">Ajouter manuellement par IP</button>
         </div>
       </div>
 
-      <!-- Kasa devices container -->
-      <div id="kasa-devices-container" class="grid" style="grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-top: 16px;">
-        <!-- Dynamically rendered Kasa device cards (plugs, switches, dimmers) -->
+      <!-- WeMo devices container -->
+      <div id="wemo-devices-container" class="grid" style="grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-top: 16px;">
       </div>
     </section>
 
@@ -997,7 +1233,7 @@
 
       <section id="energy-daily" class="card" hidden>
         <div class="card-header">
-          <h2>Ventilation quotidienne</h2>
+          <h2>Détail quotidien</h2>
           <div class="daily-controls">
             <div class="range-picker" role="tablist">
               <button type="button" class="drange-btn"    data-days="30">30j</button>
@@ -1165,7 +1401,7 @@
       <!-- Financial Breakdown Table -->
       <section id="cost-breakdown-card" class="card">
         <div class="card-header">
-          <h2>Ventilation financière</h2>
+          <h2>Répartition financière</h2>
           <div class="daily-controls">
             <div class="range-picker" role="tablist">
               <button type="button" class="cbreakdown-btn on" data-group="day">Jour</button>
@@ -1401,16 +1637,15 @@
       <section id="unknown-model-banner" class="card device-card unknown-model-banner" hidden>
         <h2 style="margin:0 0 8px">🔍 Nouveau modèle Jackery détecté</h2>
         <p class="hint" style="margin:0 0 10px">
-          Modèle <strong id="umb-name">cet appareil</strong> (model_code <code id="umb-code">?</code>) non reconnu; capacité par défaut utilisée : <strong id="umb-fallback">3024 Wh</strong>.
+          Modèle <strong id="umb-name">cet appareil</strong> (code <code id="umb-code">?</code>) non répertorié; capacité par défaut utilisée : <strong id="umb-fallback">3024 Wh</strong>.
         </p>
-        <div id="umb-probe-status" class="hint" style="margin:6px 0 10px">Analyse du nuage pour détecter la capacité…</div>
+        <div id="umb-probe-status" class="hint" style="margin:6px 0 10px">Détection de la capacité auprès du nuage…</div>
         <div id="umb-candidates" style="margin:0 0 12px"></div>
         <ol class="hint" style="margin:0 0 12px 18px; line-height:1.6">
-          <li><strong>Si une valeur ci-dessus semble exacte,</strong> cliquez sur « Utiliser cette valeur » pour l'appliquer à cet appareil.</li>
+          <li><strong>Si une valeur ci-dessus correspond à votre batterie,</strong> cliquez sur « Utiliser cette valeur » pour l'appliquer.</li>
           <li><strong>Sinon,</strong> définissez manuellement la capacité ci-dessous.</li>
         </ol>
-        <button id="umb-copy" class="btn btn-primary" type="button">Copier l'extrait PR</button>
-        <button id="umb-reprobe" class="btn btn-ghost" type="button">Sonder à nouveau</button>
+        <button id="umb-reprobe" class="btn btn-ghost" type="button">Vérifier à nouveau</button>
         <button id="umb-dismiss" class="btn btn-ghost" type="button">Masquer pour cette session</button>
       </section>
 
@@ -1599,32 +1834,10 @@
 
       <section class="card device-card">
         <div class="card-header">
-          <h2>Propriétés du nuage (débogage)</h2>
-          <button id="raw-props-toggle" class="btn btn-ghost" type="button">Afficher</button>
+          <h2>Pause temporaire du nuage Jackery</h2>
         </div>
         <p class="hint" style="margin:6px 0 12px">
-          Données brutes clé/valeur provenant du nuage Jackery pour l'appareil actif.
-        </p>
-        <pre id="raw-props-dump" class="raw-props" hidden>—</pre>
-      </section>
-
-      <section class="card device-card">
-        <div class="card-header">
-          <h2>Sonde des points de terminaison cloud (débogage)</h2>
-          <button id="cloud-probe-btn" class="btn btn-ghost" type="button">Sonder maintenant</button>
-        </div>
-        <p class="hint" style="margin:6px 0 12px">
-          Interroge des points de terminaison cloud supplémentaires (<code>/v1/device/expansionPack</code>, etc.) pour le diagnostic.
-        </p>
-        <pre id="cloud-probe-dump" class="raw-props" hidden>—</pre>
-      </section>
-
-      <section class="card device-card">
-        <div class="card-header">
-          <h2>Interrogation du nuage (Polling)</h2>
-        </div>
-        <p class="hint" style="margin:6px 0 12px">
-          Le nuage Jackery n'autorise qu'une seule session active par compte. Mettez en pause l'interrogation pour utiliser l'application mobile sur votre téléphone sans déconnexion.
+          Le nuage Jackery n'autorise qu'une seule session active par compte. Suspendez temporairement la synchronisation de Vigie lorsque vous souhaitez ouvrir l'application mobile Jackery sur votre téléphone sans conflit de session.
         </p>
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap">
           <select id="pause-duration" class="device-select">
@@ -1634,25 +1847,25 @@
             <option value="1800">30 min</option>
             <option value="3600">1 heure</option>
           </select>
-          <button id="pause-poll" class="btn btn-ghost" type="button">Suspendre l'interrogation</button>
+          <button id="pause-poll" class="btn btn-ghost" type="button">Suspendre la synchronisation</button>
           <span id="pause-status" class="hint" hidden></span>
         </div>
       </section>
 
       <section class="card device-card">
         <div class="card-header">
-          <h2>Compte Jackery</h2>
+          <h2>Compte infonuagique Jackery</h2>
         </div>
         <p class="hint" style="margin:6px 0 12px">
-          Vos identifiants Jackery sont chiffrés sur le disque. Déconnectez-vous pour les effacer.
+          Vous pouvez gérer ou remplacer vos identifiants Jackery à tout moment dans <strong>Paramètres &rarr; Intégrations</strong>.
         </p>
-        <button id="forget-creds" class="btn btn-ghost" type="button">Se déconnecter / Oublier les identifiants</button>
+        <button id="forget-creds" class="btn btn-ghost" type="button">Déconnecter le compte Jackery</button>
         <p id="forget-msg" class="login-error" hidden style="margin-top:10px"></p>
       </section>
     </section>
 
     <!-- ============== AUTOMATION TAB ============== -->
-    <section id="tab-automation" class="tab-panel" hidden data-active-group="controllers">
+    <section id="tab-automation" class="tab-panel" hidden data-active-group="schedules">
 
       <!-- Automation sub-tabs: group related cards so the tab isn't a
            giant 9-card scroll. Each card carries a data-automation-group
@@ -1790,7 +2003,7 @@
           <div style="margin-top:16px; display:flex; gap:8px; align-items:center; flex-wrap:wrap">
             <button class="btn btn-primary" type="submit">Enregistrer</button>
             <button id="sc-evaluate" class="btn btn-ghost" type="button">Évaluer maintenant</button>
-            <button id="sc-backtest" class="btn btn-ghost" type="button" title="Rejouer les N derniers jours de décisions enregistrées avec le plan actuel">Rétrotester</button>
+            <button id="sc-backtest" class="btn btn-ghost" type="button" title="Simuler les N derniers jours de décisions enregistrées avec le plan actuel">Simuler sur l'historique</button>
             <label style="display:flex; gap:4px; align-items:center; font-size:12px; color:#9aa0a6">
               jours <input id="sc-backtest-days" type="number" min="1" max="30" step="1" value="7" style="width:55px" />
             </label>
@@ -1943,7 +2156,7 @@
           <div class="settings-row">
             <label class="settings-label" for="solar-inverter-protect-cooldown">
               <span class="settings-label-text">Temps de refroidissement après surcharge</span>
-              <span class="settings-hint">Après le dépassement du seuil, maintient la prise ÉTEINTE pendant au moins cette durée après le DERNier échantillon de forte charge. 30 min (1800 s) par défaut.</span>
+              <span class="settings-hint">Après le dépassement du seuil, maintient la prise ÉTEINTE pendant au moins cette durée après le dernier échantillon de forte charge. 30 min (1800 s) par défaut.</span>
             </label>
             <div class="settings-control">
               <input id="solar-inverter-protect-cooldown" type="number" min="60" max="86400" step="60" value="1800" /> <small>s</small>
@@ -1964,15 +2177,17 @@
       <!-- RULES section: now a pure list — pick from saved devices, no IP entry. -->
       <section class="card" data-automation-group="rules">
         <div class="card-header">
-          <h2>Règles pilotées par batterie</h2>
+          <h2>Règles d'automatisation (Batterie, Radon &amp; Climat)</h2>
           <span class="hint">Déclenchement sur front · s'exécute une fois par franchissement</span>
         </div>
         <p class="hint" style="margin:6px 0 14px">
-          Lorsque l'état de charge de la batterie franchit un seuil, allumez ou éteignez l'un des appareils Kasa enregistrés. (Gérez vos prises intelligentes Kasa sous <a href="#settings" onclick="switchTab('settings'); selectSettingsSubtab('integrations');" style="color:var(--accent); text-decoration:underline;">Paramètres &rarr; Intégrations</a>).
+          Lorsque l'état de charge d'une batterie Jackery, la température extérieure ou un capteur Airthings (Radon, CO₂, COV, humidité) franchit un seuil, commutez une prise intelligente Kasa/WeMo, passez les plinthes Sinopé en mode Présent/Absent, modifiez un paramètre Jackery ou ajustez la thermopompe Daikin.
         </p>
 
         <div class="auto-toolbar">
           <button id="auto-add" class="btn btn-primary" type="button">+ Nouvelle règle</button>
+          <button id="auto-add-peak-presets" class="btn btn-ghost" type="button" title="Créer ou mettre à jour les règles automatiques pour les événements de pointe Hydro-Québec / Hilo">⚡ Règles de pointe (Hilo / Flex D)</button>
+          <button id="auto-add-sinope-outdoor-presets" class="btn btn-ghost" type="button" title="Créer ou mettre à jour la règle d'hystérésis extérieure pour Sinopé Maison (≥ 10 °C Absent, < 5 °C Présent)">🌤️ Sinopé Maison (10 °C / 5 °C)</button>
           <span id="auto-rules-filter" class="auto-filter">
             <span class="hint">Règles affichées pour :</span>
             <span id="auto-rules-filter-name" class="auto-filter-name">Tous les appareils</span>
@@ -1993,13 +2208,13 @@
           <div class="auto-form-grid">
             <label class="auto-field">
               <span class="auto-label">Nom</span>
-              <input id="auto-name" type="text" required placeholder="ex. Éteindre le chauffage si batterie faible" />
+              <input id="auto-name" type="text" required placeholder="ex. Ventiler Daikin si Radon >= 150 Bq/m³" />
             </label>
 
             <label class="auto-field">
-              <span class="auto-label">Appareil Jackery à surveiller</span>
-              <select id="auto-jackery" required>
-                <option value="">— choisir un appareil —</option>
+              <span class="auto-label">Appareil Jackery (pour conditions de batterie)</span>
+              <select id="auto-jackery">
+                <option value="">— aucun / non applicable —</option>
               </select>
             </label>
 
@@ -2013,18 +2228,23 @@
 
             <fieldset class="auto-field">
               <legend class="auto-label">Type d'action</legend>
-              <div class="auto-action-row">
-                <label><input type="radio" name="auto-action-type" value="kasa" checked /> Prise intelligente Kasa</label>
-                <label><input type="radio" name="auto-action-type" value="jackery_setting" /> Paramètre de batterie Jackery</label>
+              <div class="auto-action-row" style="flex-wrap:wrap; gap:12px;">
+                <label><input type="radio" name="auto-action-type" value="kasa" checked /> 🔌 Prise intelligente Kasa</label>
+                <label><input type="radio" name="auto-action-type" value="wemo" /> 🔌 Prise intelligente WeMo</label>
+                <label><input type="radio" name="auto-action-type" value="daikin_fan" /> ❄️ Ventilation / Horaire Daikin</label>
+                <label><input type="radio" name="auto-action-type" value="daikin_temp" /> 🌡️ Température Daikin</label>
+                <label><input type="radio" name="auto-action-type" value="sinope_mode" /> 🔥 Mode Présent / Absent Sinopé</label>
+                <label><input type="radio" name="auto-action-type" value="midea_dehumidifier" /> 💧 Déshumidificateur Danby</label>
+                <label><input type="radio" name="auto-action-type" value="jackery_setting" /> 🔋 Paramètre de batterie Jackery</label>
               </div>
             </fieldset>
 
             <div id="auto-kasa-action-group">
               <fieldset class="auto-field">
-                <legend class="auto-label">Puis commuter la prise sur</legend>
+                <legend class="auto-label">Action sur la prise</legend>
                 <div class="auto-action-row">
-                  <label><input type="radio" name="auto-action" value="on" /> Marche</label>
-                  <label><input type="radio" name="auto-action" value="off" checked /> Arrêt</label>
+                  <label><input type="radio" name="auto-action" value="on" /> Allumer</label>
+                  <label><input type="radio" name="auto-action" value="off" checked /> Éteindre</label>
                 </div>
               </fieldset>
 
@@ -2034,6 +2254,143 @@
                   <option value="">— choisir un appareil enregistré —</option>
                 </select>
                 <span class="hint" id="auto-kasa-pick-hint"></span>
+              </label>
+            </div>
+
+            <div id="auto-wemo-action-group" hidden>
+              <fieldset class="auto-field">
+                <legend class="auto-label">Action sur la prise WeMo</legend>
+                <div class="auto-action-row">
+                  <label><input type="radio" name="auto-wemo-action" value="on" /> Allumer</label>
+                  <label><input type="radio" name="auto-wemo-action" value="off" checked /> Éteindre</label>
+                </div>
+              </fieldset>
+
+              <label class="auto-field" id="auto-wemo-pick-label">
+                <span class="auto-label">Prise WeMo</span>
+                <select id="auto-wemo-pick">
+                  <option value="">— choisir une prise enregistrée —</option>
+                </select>
+                <span class="hint" id="auto-wemo-pick-hint"></span>
+              </label>
+            </div>
+
+            <div id="auto-daikin-action-group" hidden>
+              <label class="auto-field">
+                <span class="auto-label">Thermostat Daikin cible</span>
+                <select id="auto-daikin-device-pick" class="device-select">
+                  <option value="all">Tous les thermostats Daikin</option>
+                </select>
+              </label>
+
+              <label class="auto-field">
+                <span class="auto-label">Mode d'action Ventilation Daikin</span>
+                <select id="auto-daikin-fan-mode" class="device-select">
+                  <option value="schedule">Horaire de brassage (X min/h)</option>
+                  <option value="always_on">Brassage continu (60 min/h)</option>
+                  <option value="air_clean">Purification d'air (Air Clean — 3h vitesse moy.)</option>
+                  <option value="off">Désactiver le brassage horaire (Auto 0 min/h)</option>
+                  <option value="air_clean_stop">Arrêter Air Clean et restaurer</option>
+                </select>
+              </label>
+
+              <div id="auto-daikin-schedule-params" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:12px; margin-top:8px;">
+                <label class="auto-field">
+                  <span class="auto-label">Durée par heure</span>
+                  <select id="auto-daikin-duration" class="device-select">
+                    <option value="5">5 min / heure</option>
+                    <option value="15">15 min / heure</option>
+                    <option value="30">30 min / heure</option>
+                    <option value="45" selected>45 min / heure</option>
+                    <option value="60">60 min / heure (Continu)</option>
+                    <option value="0">0 min / heure (Auto)</option>
+                  </select>
+                </label>
+
+                <label class="auto-field">
+                  <span class="auto-label">Vitesse du ventilateur</span>
+                  <select id="auto-daikin-speed" class="device-select">
+                    <option value="0">Faible</option>
+                    <option value="1" selected>Moyenne</option>
+                    <option value="2">Élevée</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div id="auto-daikin-temp-action-group" hidden>
+              <label class="auto-field">
+                <span class="auto-label">Thermostat Daikin cible</span>
+                <select id="auto-daikin-temp-device-pick" class="device-select">
+                  <option value="all">Tous les thermostats Daikin</option>
+                </select>
+              </label>
+
+              <label class="auto-field">
+                <span class="auto-label">Mode d'ajustement de température</span>
+                <select id="auto-daikin-temp-mode" class="device-select">
+                  <option value="offset">Décalage relatif par rapport à la consigne initiale (±°C)</option>
+                  <option value="restore">Rétablir la température initiale / l'horaire d'origine</option>
+                  <option value="absolute">Consigne fixe (°C)</option>
+                </select>
+              </label>
+
+              <label class="auto-field" id="auto-daikin-temp-delta-wrap">
+                <span class="auto-label">Variation de température (°C)</span>
+                <select id="auto-daikin-temp-delta" class="device-select">
+                  <option value="3">+3,0 °C (Préchauffage fort)</option>
+                  <option value="2.5">+2,5 °C</option>
+                  <option value="2" selected>+2,0 °C (Préchauffage avant pointe)</option>
+                  <option value="1.5">+1,5 °C</option>
+                  <option value="1">+1,0 °C</option>
+                  <option value="-1">-1,0 °C</option>
+                  <option value="-2">-2,0 °C</option>
+                  <option value="-3">-3,0 °C</option>
+                  <option value="-4">-4,0 °C (Réduction pendant pointe)</option>
+                  <option value="-5">-5,0 °C</option>
+                  <option value="-6">-6,0 °C</option>
+                </select>
+              </label>
+
+              <label class="auto-field" id="auto-daikin-temp-sp-wrap" hidden>
+                <span class="auto-label">Consigne cible (°C)</span>
+                <input id="auto-daikin-temp-setpoint" type="number" min="10" max="30" step="0.5" value="20.0" />
+              </label>
+            </div>
+
+            <div id="auto-sinope-mode-action-group" hidden>
+              <label class="auto-field">
+                <span class="auto-label">Emplacement Sinopé cible (Chalet exclu par défaut)</span>
+                <select id="auto-sinope-location-pick" class="device-select">
+                  <option value="maison" selected>🏠 Maison</option>
+                  <option value="chalet">🌲 Chalet</option>
+                </select>
+              </label>
+
+              <label class="auto-field">
+                <span class="auto-label">Mode d'occupation Sinopé</span>
+                <select id="auto-sinope-mode-val" class="device-select">
+                  <option value="away" selected>🚗 Mode Absent (économie)</option>
+                  <option value="home">🏠 Mode Présent (horaire / confort)</option>
+                </select>
+              </label>
+            </div>
+
+            <div id="auto-midea-action-group" hidden>
+              <label class="auto-field">
+                <span class="auto-label">Déshumidificateur Danby cible</span>
+                <select id="auto-midea-device-pick" class="device-select">
+                  <option value="all">Tous les déshumidificateurs Danby</option>
+                </select>
+              </label>
+
+              <label class="auto-field">
+                <span class="auto-label">Action sur le déshumidificateur</span>
+                <select id="auto-midea-action-val" class="device-select">
+                  <option value="off" selected>Arrêter (sauvegarder l'état avant pointe)</option>
+                  <option value="restore">Rétablir l'état d'avant pointe</option>
+                  <option value="on">Allumer (Marche)</option>
+                </select>
               </label>
             </div>
 
@@ -2091,56 +2448,8 @@
       </section>
     </section>
 
-    <!-- ============== LOGS TAB ============== -->
-    <section id="tab-logs" class="tab-panel" hidden>
-      <section class="card">
-        <div class="card-header">
-          <h2>Événements du pont</h2>
-          <div class="logs-controls">
-            <select id="logs-filter" class="device-select">
-              <option value="all" selected>Tous</option>
-              <option value="error">Erreurs</option>
-              <option value="warn">Avertissements+</option>
-              <option value="info">Infos+</option>
-              <option value="auth">Auth</option>
-              <option value="poll">Sondage</option>
-              <option value="mqtt">MQTT</option>
-              <option value="session">Session</option>
-            </select>
-            <label class="logs-auto">
-              <input type="checkbox" id="logs-auto" checked /> actualisation auto
-            </label>
-            <button id="logs-refresh" class="btn btn-ghost" type="button">Actualiser</button>
-          </div>
-        </div>
-        <p class="hint" style="margin:6px 0 12px">
-          Activité récente du pont — connexion, sondage, publications MQTT, conflits de session. Les plus récents en haut.
-        </p>
-        <div id="logs-list" class="logs-list"></div>
-      </section>
-
-      <section class="card">
-        <div class="card-header">
-          <h2>Débogage</h2>
-          <span id="debug-status" class="hint" hidden></span>
-        </div>
-        <p class="hint" style="margin:6px 0 12px">
-          Requêtes ponctuelles sur la base de données locale — utiles pour vérifier les pipelines de prévision, de recharge intelligente et de blocs de batterie sans quitter le tableau de bord. Chaque bouton affiche ses résultats dans le panneau ci-dessous.
-        </p>
-        <div class="debug-buttons">
-          <button id="dbg-forecast-24h" class="btn btn-ghost" type="button">Prévision vs réel (24 h)</button>
-          <button id="dbg-forecast-buckets" class="btn btn-ghost" type="button">Précision des prévisions (par horizon)</button>
-          <button id="dbg-smart-charge" class="btn btn-ghost" type="button">Analytique recharge intelligente</button>
-          <button id="dbg-daily-summary" class="btn btn-ghost" type="button">Résumé quotidien (7 dern. jours)</button>
-          <button id="dbg-battery-packs" class="btn btn-ghost" type="button">Blocs de batterie (en direct)</button>
-          <button id="dbg-raw-props" class="btn btn-ghost" type="button">Propriétés infonuagiques brutes</button>
-          <button id="dbg-cloud-probe" class="btn btn-ghost" type="button">Sonde de point de terminaison cloud</button>
-          <button id="dbg-copy-all" class="btn btn-primary" type="button">Copier toutes les données</button>
-          <button id="dbg-clear" class="btn btn-ghost" type="button">Effacer</button>
-        </div>
-        <div id="debug-output" class="debug-output" hidden></div>
-      </section>
-    </section>
+    <!-- Legacy placeholder preserved for programmatic compatibility; logs now live in Settings -> Journaux -->
+    <section id="tab-logs" class="tab-panel" hidden></section>
 
     <!-- ============== SETTINGS TAB ============== -->
     <section id="tab-settings" class="tab-panel" hidden>
@@ -2155,66 +2464,202 @@
       </div>
       <nav id="settings-subtabs" class="settings-subtabs" role="tablist" aria-label="Sections des paramètres">
         <button class="settings-subtab on" type="button" role="tab"
-                data-settings-tab="general">Général</button>
+                data-settings-tab="general">Affichage &amp; Général</button>
         <button class="settings-subtab" type="button" role="tab"
                 data-settings-tab="integrations">Intégrations</button>
         <button class="settings-subtab" type="button" role="tab"
-                data-settings-tab="intelligence">Intelligence IA</button>
-        <button class="settings-subtab" type="button" role="tab"
                 data-settings-tab="rates">Tarifs</button>
+        <button class="settings-subtab" type="button" role="tab"
+                data-settings-tab="notifications">Notifications</button>
+        <button class="settings-subtab" type="button" role="tab"
+                data-settings-tab="intelligence">Intelligence IA</button>
         <button class="settings-subtab" type="button" role="tab"
                 data-settings-tab="backup">Sauvegarde</button>
         <button class="settings-subtab" type="button" role="tab"
-                data-settings-tab="notifications">Notifications</button>
+                data-settings-tab="logs">📋 Journaux &amp; Diagnostics</button>
       </nav>
 
       <div data-settings-group="general">
-      <section class="card device-card collapsible" id="settings-card-runtime" data-settings-collapse-key="runtime">
+      <section class="card device-card collapsible" id="settings-card-display" data-settings-collapse-key="display">
         <div class="card-header collapsible-header">
-          <h2>Paramètres d'exécution</h2>
-          <span id="settings-status" class="hint" hidden></span>
-          <span class="collapsible-chevron" aria-hidden="true">▾</span>
-        </div>
-        <p class="hint" style="margin:6px 0 16px">
-          Les modifications sont enregistrées dans <code>/data/settings.json</code> et s'appliquent au prochain cycle de sondage (aucun redémarrage requis). Les variables d'environnement de votre fichier <code>.env</code> servent de valeurs par défaut jusqu'à ce que vous enregistriez une valeur ici.
-        </p>
-        <form id="settings-form">
-          <div id="settings-fields" class="settings-fields"></div>
-          <div style="margin-top:16px; display:flex; gap:8px; align-items:center">
-            <button class="btn btn-primary" type="submit">Enregistrer</button>
-            <button id="settings-reload" class="btn btn-ghost" type="button">Recharger</button>
-          </div>
-        </form>
-      </section>
-
-      <section class="card device-card collapsible collapsed" id="settings-card-display" data-settings-collapse-key="display">
-        <div class="card-header collapsible-header">
-          <h2>Affichage</h2>
+          <h2>Affichage &amp; Préférences</h2>
           <span id="settings-display-status" class="hint">—</span>
           <span class="collapsible-chevron" aria-hidden="true">▾</span>
         </div>
         <p class="hint" style="margin:6px 0 12px">
-          Préférences propres à ce navigateur. Mémorisées localement pour que chaque ordinateur ou tablette murale puisse avoir ses propres réglages.
+          Préférences propres à cet appareil ou navigateur (mémorisées localement).
         </p>
-        <label class="keep-awake-row">
-          <input id="keep-awake-toggle" type="checkbox" />
-          <span>Garder l'écran allumé</span>
-          <span id="keep-awake-status" class="hint"></span>
-        </label>
-        <p class="hint" style="margin:8px 0 4px 30px">
-          Pour les tableaux de bord sur iPad / tablette murale — utilise Wake Lock pour empêcher la mise en veille de l'écran tant que l'onglet est actif.
-        </p>
-        <div class="temp-unit-row" style="margin-top:14px">
-          <span>Température</span>
+        <div class="temp-unit-row" style="margin-bottom:14px">
+          <span>Unité de température</span>
           <div class="temp-unit-pills" role="radiogroup" aria-label="Unité de température">
             <button id="temp-unit-c" class="temp-pill on" type="button" role="radio" aria-checked="true">°C</button>
             <button id="temp-unit-f" class="temp-pill"    type="button" role="radio" aria-checked="false">°F</button>
           </div>
         </div>
+        <label class="keep-awake-row">
+          <input id="keep-awake-toggle" type="checkbox" />
+          <span>Garder l'écran allumé (mode tablette murale)</span>
+          <span id="keep-awake-status" class="hint"></span>
+        </label>
+        <p class="hint" style="margin:6px 0 4px 30px">
+          Empêche la mise en veille automatique de l'écran tant que l'onglet Vigie est ouvert au premier plan.
+        </p>
+      </section>
+
+      <section class="card device-card collapsible collapsed" id="settings-card-runtime" data-settings-collapse-key="runtime">
+        <div class="card-header collapsible-header">
+          <h2>Paramètres avancés du pont &amp; alertes</h2>
+          <span id="settings-status" class="hint" hidden></span>
+          <span class="collapsible-chevron" aria-hidden="true">▾</span>
+        </div>
+        <p class="hint" style="margin:6px 0 16px">
+          Intervalles de rafraîchissement du pont local Jackery, seuils de batterie faible et heure d'analyse quotidienne. Les modifications s'appliquent immédiatement sans redémarrer le serveur.
+        </p>
+        <form id="settings-form">
+          <div id="settings-fields" class="settings-fields"></div>
+          <div style="margin-top:16px; display:flex; gap:8px; align-items:center">
+            <button class="btn btn-primary" type="submit">Enregistrer</button>
+            <button id="settings-reload" class="btn btn-ghost" type="button">Réinitialiser l'affichage</button>
+          </div>
+        </form>
       </section>
       </div><!-- /data-settings-group=general -->
 
+      <div data-settings-group="logs" hidden>
+        <section class="card">
+          <div class="card-header">
+            <h2>Événements du pont</h2>
+            <div class="logs-controls">
+              <select id="logs-filter" class="device-select">
+                <option value="all" selected>Tous</option>
+                <option value="error">Erreurs</option>
+                <option value="warn">Avertissements+</option>
+                <option value="info">Infos+</option>
+                <option value="auth">Authentification</option>
+                <option value="poll">Synchronisation</option>
+                <option value="mqtt">MQTT</option>
+                <option value="session">Session</option>
+              </select>
+              <label class="logs-auto">
+                <input type="checkbox" id="logs-auto" checked /> actualisation auto
+              </label>
+              <button id="logs-refresh" class="btn btn-ghost" type="button">Actualiser</button>
+            </div>
+          </div>
+          <p class="hint" style="margin:6px 0 12px">
+            Activité récente du pont — connexion, synchronisation, publications MQTT et reprises de session (les plus récents en haut).
+          </p>
+          <div id="logs-list" class="logs-list"></div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>Outils de diagnostic</h2>
+            <span id="debug-status" class="hint" hidden></span>
+          </div>
+          <p class="hint" style="margin:6px 0 12px">
+            Requêtes ponctuelles d'inspection sur la base de données locale et le nuage Jackery. Chaque bouton affiche ses résultats dans le panneau ci-dessous.
+          </p>
+          <div class="debug-buttons">
+            <button id="dbg-forecast-24h" class="btn btn-ghost" type="button">Prévision vs réel (24 h)</button>
+            <button id="dbg-forecast-buckets" class="btn btn-ghost" type="button">Précision des prévisions (par horizon)</button>
+            <button id="dbg-smart-charge" class="btn btn-ghost" type="button">Analytique recharge intelligente</button>
+            <button id="dbg-daily-summary" class="btn btn-ghost" type="button">Résumé quotidien (7 dern. jours)</button>
+            <button id="dbg-battery-packs" class="btn btn-ghost" type="button">Blocs de batterie (en direct)</button>
+            <button id="dbg-raw-props" class="btn btn-ghost" type="button">Propriétés infonuagiques brutes</button>
+            <button id="dbg-cloud-probe" class="btn btn-ghost" type="button">Points de terminaison cloud</button>
+            <button id="dbg-copy-all" class="btn btn-primary" type="button">Copier toutes les données</button>
+            <button id="dbg-clear" class="btn btn-ghost" type="button">Effacer</button>
+          </div>
+          <div id="debug-output" class="debug-output" hidden></div>
+        </section>
+      </div><!-- /data-settings-group=logs -->
+
       <div data-settings-group="integrations" hidden>
+      <!-- Jackery Cloud Account Integration Card -->
+      <section class="card device-card collapsible collapsed" id="settings-card-jackery" data-settings-collapse-key="jackery">
+        <div class="card-header collapsible-header" id="settings-jackery-toggle"
+             role="button" tabindex="0" aria-expanded="false">
+          <h2>🔋 Batteries Jackery (Nuage)</h2>
+          <span id="jackery-creds-status" class="hint">—</span>
+          <span class="collapsible-chevron" aria-hidden="true">▾</span>
+        </div>
+        <p class="hint" style="margin:6px 0 12px">
+          Connectez votre compte infonuagique Jackery pour suivre vos stations d'énergie portatives et batteries d'extension. Chiffré localement avec AES-256-GCM.
+        </p>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <button id="jackery-open-login-btn" class="btn btn-primary" type="button">Connecter / Modifier le compte</button>
+          <button id="jackery-forget-inline-btn" class="btn btn-ghost" type="button">Supprimer les identifiants</button>
+        </div>
+      </section>
+
+      <!-- Airthings Radon & Indoor Air Quality Integration Card -->
+      <section class="card device-card collapsible collapsed" id="settings-card-airthings" data-settings-collapse-key="airthings">
+        <div class="card-header collapsible-header" id="settings-airthings-toggle"
+             role="button" tabindex="0" aria-expanded="false">
+          <h2>🌬️ Airthings Cloud API (Radon &amp; Qualité de l'air)</h2>
+          <span id="airthings-creds-status" class="hint">Non configuré</span>
+          <span class="collapsible-chevron" aria-hidden="true">▾</span>
+        </div>
+        <p class="hint" style="margin:6px 0 12px">
+          Connectez vos moniteurs de radon et de qualité de l'air intérieur <strong>Airthings</strong> (View Plus, View Radon, Wave Plus, Wave Radon) via l'API Cloud officielle. Générez un <strong>Client ID</strong> et un <strong>Client Secret</strong> gratuits sur <code>dashboard.airthings.com/integrations/api-integration</code>. Stockés chiffrés sur le disque (AES-256-GCM).
+        </p>
+        <p id="airthings-state-line" class="hint" style="margin:6px 0 12px"></p>
+        <form id="airthings-creds-form">
+          <div class="settings-fields">
+            <div class="settings-row">
+              <label class="settings-label" for="airthings-loc-select">
+                <span class="settings-label-text">Emplacement par défaut</span>
+                <span class="settings-hint">Lieu associé à ce compte Airthings (vous pouvez aussi réassigner chaque capteur individuellement)</span>
+              </label>
+              <div class="settings-control">
+                <select id="airthings-loc-select" class="device-select" style="min-width:200px">
+                  <option value="maison" selected>🏠 Maison</option>
+                  <option value="chalet">🌲 Chalet</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="settings-row">
+              <label class="settings-label" for="airthings-client-id">
+                <span class="settings-label-text">Client ID Airthings</span>
+                <span class="settings-hint">Identifiant client OAuth2 obtenu sur dashboard.airthings.com</span>
+              </label>
+              <div class="settings-control">
+                <input id="airthings-client-id" type="text" class="device-select" autocomplete="off" placeholder="ex. 12345678-abcd-..." style="min-width:280px" />
+              </div>
+            </div>
+
+            <div class="settings-row">
+              <label class="settings-label" for="airthings-client-secret">
+                <span class="settings-label-text">Client Secret Airthings</span>
+                <span class="settings-hint">Secret client OAuth2 (laissez vide pour conserver le secret déjà enregistré)</span>
+              </label>
+              <div class="settings-control">
+                <input id="airthings-client-secret" type="password" class="device-select" autocomplete="off" placeholder="Secret API Airthings…" style="min-width:280px" />
+              </div>
+            </div>
+
+            <div class="settings-row">
+              <label class="settings-label" for="airthings-email">
+                <span class="settings-label-text">Courriel du compte (facultatif)</span>
+                <span class="settings-hint">Note de référence pour identifier le compte</span>
+              </label>
+              <div class="settings-control">
+                <input id="airthings-email" type="email" class="device-select" autocomplete="off" placeholder="vous@exemple.com" style="min-width:240px" />
+              </div>
+            </div>
+
+            <div id="airthings-msg" class="hint" style="margin:8px 0" hidden></div>
+            <div style="margin-top:14px; display:flex; gap:8px; flex-wrap:wrap;">
+              <button id="airthings-save-btn" class="btn btn-primary" type="submit">Vérifier &amp; Enregistrer</button>
+              <button id="airthings-clear-btn" class="btn btn-ghost" type="button">Supprimer</button>
+              <button id="airthings-poll-btn" class="btn btn-ghost" type="button">Synchroniser</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
       <!-- TP-Link Kasa Smart Plugs Integration Card -->
       <section class="card device-card collapsible collapsed" id="settings-card-kasa" data-settings-collapse-key="kasa">
         <div class="card-header collapsible-header" id="settings-kasa-toggle"
@@ -2305,8 +2750,220 @@
               <div id="kasa-creds-msg" class="hint" style="margin:8px 0" hidden></div>
               <div style="margin-top:14px; display:flex; gap:8px">
                 <button class="btn btn-primary" type="submit">Enregistrer les identifiants</button>
-                <button id="kasa-creds-clear" class="btn btn-ghost" type="button">Oublier</button>
+                <button id="kasa-creds-clear" class="btn btn-ghost" type="button">Supprimer</button>
               </div>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- Belkin WeMo Smart Plugs Integration Card -->
+      <section class="card device-card collapsible collapsed" id="settings-card-wemo" data-settings-collapse-key="wemo">
+        <div class="card-header collapsible-header" id="settings-wemo-toggle"
+             role="button" tabindex="0" aria-expanded="false">
+          <h2>Prises intelligentes Belkin WeMo (Local UPnP)</h2>
+          <span id="wemo-settings-status" class="hint">—</span>
+          <span class="collapsible-chevron" aria-hidden="true">▾</span>
+        </div>
+        <p class="hint" style="margin:6px 0 12px">
+          Contrôlez vos anciennes prises Belkin WeMo (F7C063 Mini, etc.) directement sur le réseau local via UPnP/SOAP, sans aucun service infonuagique Belkin. Vigie ajuste automatiquement le port UPnP (49152–49155) et les changements d'IP DHCP.
+        </p>
+
+        <div style="margin-top:14px; margin-bottom:20px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+            <h3 style="margin:0; font-size:14px; font-weight:600; color:var(--text);">Prises WeMo enregistrées</h3>
+            <span id="wemo-discover-status" class="hint" hidden></span>
+            <div class="auto-toolbar" style="margin:0;">
+              <button id="wemo-add" class="btn btn-primary btn-tiny" type="button">+ Ajouter une prise</button>
+              <button id="wemo-discover" class="btn btn-ghost btn-tiny" type="button">Découvrir sur le réseau local</button>
+            </div>
+          </div>
+
+          <div id="wemo-discovered" class="auto-discovered" hidden></div>
+          <div id="wemo-list" class="kasa-list"></div>
+        </div>
+
+        <!-- Inline WeMo device editor -->
+        <div id="wemo-editor" class="card" style="margin-top:14px; margin-bottom:10px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.1);" hidden>
+          <div class="card-header" style="padding-bottom:8px;">
+            <h3 id="wemo-editor-title" style="margin:0; font-size:14px;">Ajouter une prise WeMo</h3>
+            <button id="wemo-editor-close" class="btn btn-ghost btn-tiny" type="button">Annuler</button>
+          </div>
+          <form id="wemo-form">
+            <div class="auto-form-grid">
+              <label class="auto-field">
+                <span class="auto-label">Adresse IP</span>
+                <input id="wemo-host" type="text" required placeholder="192.168.86.39" autocomplete="off" />
+              </label>
+              <label class="auto-field">
+                <span class="auto-label">Port UPnP (facultatif)</span>
+                <input id="wemo-port" type="number" min="1" max="65535" placeholder="49153 (auto)" autocomplete="off" />
+              </label>
+              <label class="auto-field">
+                <span class="auto-label">Alias / Nom (facultatif)</span>
+                <input id="wemo-alias" type="text" maxlength="64" placeholder="Rempli automatiquement depuis la prise" autocomplete="off" />
+                <span class="hint" style="font-size:11px;">Également appliqué sur la prise physique via UPnP si elle est en ligne.</span>
+              </label>
+              <label class="auto-field">
+                <span class="auto-label">Emplacement</span>
+                <select id="wemo-location-id">
+                  <option value="maison">Maison</option>
+                  <option value="chalet">Chalet</option>
+                </select>
+              </label>
+              <label class="auto-field">
+                <span class="auto-label">Puissance estimée en marche (W, facultatif)</span>
+                <input id="wemo-est-watts" type="number" min="0" step="1" placeholder="Ex. 85 (pour NILM / bilan)" autocomplete="off" />
+              </label>
+              <label class="auto-field">
+                <span class="auto-label">Assignée à la batterie Jackery</span>
+                <select id="wemo-jackery-sn">
+                  <option value="">— non assignée (visible partout) —</option>
+                </select>
+              </label>
+              <div id="wemo-test-result" class="hint" hidden></div>
+            </div>
+            <div style="margin-top:14px; display:flex; gap:8px">
+              <button id="wemo-test-btn" class="btn btn-ghost" type="button">Tester la connexion</button>
+              <button class="btn btn-primary" type="submit">Enregistrer la prise</button>
+              <button id="wemo-cancel" class="btn btn-ghost" type="button">Annuler</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- Chamberlain / LiftMaster myQ Garage Doors Integration Card -->
+      <section class="card device-card collapsible collapsed" id="settings-card-myq" data-settings-collapse-key="myq">
+        <div class="card-header collapsible-header" id="settings-myq-toggle"
+             role="button" tabindex="0" aria-expanded="false">
+          <h2>Portes de garage Chamberlain / LiftMaster myQ</h2>
+          <span id="myq-settings-status" class="hint">—</span>
+          <span class="collapsible-chevron" aria-hidden="true">▾</span>
+        </div>
+        <p class="hint" style="margin:6px 0 12px">
+          Surveillez l'état <b>Ouverte / Fermée</b> et envoyez la commande <b>Fermer</b> sur un réseau local privé sans nouveau matériel :
+          activez les alertes courriel gratuites dans l'app mobile <b>myQ</b> (<i>Notifications &rarr; Ouverte / Fermée &rarr; Immédiatement &rarr; Courriel</i>) pour le suivi d'état en lecture seule via IMAP, et ajoutez facultativement une clé <b>IFTTT Maker Webhooks</b> pour commander la fermeture.
+        </p>
+
+        <!-- Global myQ IMAP + IFTTT configuration form -->
+        <form id="myq-config-form" class="card" style="padding:14px; margin-bottom:18px; background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.08);">
+          <div style="font-size:13px; font-weight:600; margin-bottom:10px; color:var(--text);">
+            1. Lecture d'état (IMAP) &amp; Clé IFTTT (Fermeture)
+          </div>
+          <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;">
+            <label style="display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer;">
+              <input id="myq-imap-enabled" type="checkbox" checked />
+              <span>Lire automatiquement les courriels d'alerte myQ (IMAP SSL en lecture seule — ne marque jamais vos courriels comme lus)</span>
+            </label>
+            <label style="display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer;">
+              <input id="myq-use-notif-gmail" type="checkbox" checked />
+              <span>Réutiliser le compte Gmail configuré dans <b>Paramètres &rarr; Notifications</b> <span id="myq-notif-gmail-badge" class="hint"></span></span>
+            </label>
+            <label style="display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer;">
+              <input id="myq-auto-discover" type="checkbox" checked />
+              <span>Ajouter automatiquement les portes détectées dans les courriels d'alerte myQ</span>
+            </label>
+          </div>
+
+          <div id="myq-custom-imap-fields" class="auto-form-grid" style="margin-bottom:12px;" hidden>
+            <label class="auto-field">
+              <span class="auto-label">Serveur IMAP</span>
+              <input id="myq-imap-host" type="text" value="imap.gmail.com" placeholder="imap.gmail.com" autocomplete="off" />
+            </label>
+            <label class="auto-field">
+              <span class="auto-label">Port IMAP SSL</span>
+              <input id="myq-imap-port" type="number" min="1" max="65535" value="993" autocomplete="off" />
+            </label>
+            <label class="auto-field">
+              <span class="auto-label">Adresse courriel IMAP</span>
+              <input id="myq-imap-username" type="email" placeholder="votre.nom@gmail.com" autocomplete="off" />
+            </label>
+            <label class="auto-field">
+              <span class="auto-label">Mot de passe d'application IMAP</span>
+              <input id="myq-imap-password" type="password" placeholder="Mot de passe d'application (16 caract.)" autocomplete="new-password" />
+            </label>
+          </div>
+
+          <div class="auto-form-grid">
+            <label class="auto-field">
+              <span class="auto-label">Clé Webhook IFTTT Maker (facultatif — pour « Fermer »)</span>
+              <input id="myq-ifttt-key" type="password" placeholder="Ex. bX9_votreCleMakerIFTTT..." autocomplete="new-password" />
+              <span class="hint" style="font-size:11px;">Trouvée dans IFTTT &rarr; Webhooks &rarr; Documentation. Chiffrée au repos (AES-256-GCM).</span>
+            </label>
+            <label class="auto-field">
+              <span class="auto-label">Filtre d'expéditeur / objet IMAP</span>
+              <input id="myq-sender-filter" type="text" value="myq,chamberlain,liftmaster,ifttt" placeholder="myq,chamberlain,liftmaster,ifttt" autocomplete="off" />
+            </label>
+          </div>
+
+          <div id="myq-config-result" class="hint" style="margin-top:10px;" hidden></div>
+          <div style="margin-top:12px; display:flex; flex-wrap:wrap; gap:8px;">
+            <button class="btn btn-primary btn-tiny" type="submit">Enregistrer la configuration</button>
+            <button id="myq-test-imap-btn" class="btn btn-ghost btn-tiny" type="button">Tester la lecture IMAP</button>
+            <button id="myq-clear-ifttt-btn" class="btn btn-ghost btn-tiny" type="button" hidden>Effacer la clé IFTTT</button>
+          </div>
+        </form>
+
+        <!-- Saved Garage Doors list -->
+        <div style="margin-top:14px; margin-bottom:12px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+            <h3 style="margin:0; font-size:14px; font-weight:600; color:var(--text);">2. Portes de garage enregistrées</h3>
+            <div class="auto-toolbar" style="margin:0;">
+              <button id="myq-add" class="btn btn-primary btn-tiny" type="button">+ Ajouter une porte</button>
+              <button id="myq-poll-now" class="btn btn-ghost btn-tiny" type="button">🔄 Vérifier les courriels</button>
+            </div>
+          </div>
+          <div id="myq-list" class="kasa-list"></div>
+        </div>
+
+        <!-- Inline Garage Door editor -->
+        <div id="myq-editor" class="card" style="margin-top:14px; margin-bottom:10px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.1);" hidden>
+          <div class="card-header" style="padding-bottom:8px;">
+            <h3 id="myq-editor-title" style="margin:0; font-size:14px;">Ajouter une porte de garage myQ</h3>
+            <button id="myq-editor-close" class="btn btn-ghost btn-tiny" type="button">Annuler</button>
+          </div>
+          <form id="myq-form">
+            <input id="myq-door-id" type="hidden" value="" />
+            <div class="auto-form-grid">
+              <label class="auto-field">
+                <span class="auto-label">Nom affiché dans Vigie</span>
+                <input id="myq-door-alias" type="text" required maxlength="64" placeholder="Ex. Porte de garage principale" autocomplete="off" />
+              </label>
+              <label class="auto-field">
+                <span class="auto-label">Nom dans l'app myQ (facultatif)</span>
+                <input id="myq-door-myq-name" type="text" maxlength="64" placeholder="Ex. Garage Door (si différent)" autocomplete="off" />
+                <span class="hint" style="font-size:11px;">Utilisé pour associer les courriels d'alerte myQ à cette porte.</span>
+              </label>
+              <label class="auto-field">
+                <span class="auto-label">Emplacement</span>
+                <select id="myq-door-location">
+                  <option value="maison">Maison</option>
+                  <option value="chalet">Chalet</option>
+                </select>
+              </label>
+              <label class="auto-field">
+                <span class="auto-label">État actuel</span>
+                <select id="myq-door-initial-state">
+                  <option value="closed">Fermée</option>
+                  <option value="open">Ouverte</option>
+                  <option value="unknown">Inconnu (attendre la 1re alerte)</option>
+                </select>
+              </label>
+              <label class="auto-field">
+                <span class="auto-label">Événement Webhook IFTTT « Fermer » (facultatif)</span>
+                <input id="myq-door-ifttt-event" type="text" maxlength="64" placeholder="Ex. close_garage_main" autocomplete="off" />
+                <span class="hint" style="font-size:11px;">Nom d'événement de l'applet IFTTT qui ferme cette porte.</span>
+              </label>
+              <label class="auto-field">
+                <span class="auto-label">Puissance moteur en mouvement (W, facultatif)</span>
+                <input id="myq-door-motor-watts" type="number" min="0" step="10" value="350" placeholder="350" autocomplete="off" />
+              </label>
+            </div>
+            <div id="myq-door-test-result" class="hint" style="margin-top:8px;" hidden></div>
+            <div style="margin-top:14px; display:flex; flex-wrap:wrap; gap:8px;">
+              <button class="btn btn-primary" type="submit">Enregistrer la porte</button>
+              <button id="myq-test-ifttt-btn" class="btn btn-ghost" type="button">Tester « Fermer » via IFTTT</button>
+              <button id="myq-cancel" class="btn btn-ghost" type="button">Annuler</button>
             </div>
           </form>
         </div>
@@ -2344,8 +3001,8 @@
             <div id="sinope-msg" class="hint" style="margin:8px 0" hidden></div>
             <div style="margin-top:14px; display:flex; gap:8px">
               <button id="sinope-save-btn" class="btn btn-primary" type="submit">Se connecter &amp; Enregistrer</button>
-              <button id="sinope-clear-btn" class="btn btn-ghost" type="button">Oublier</button>
-              <button id="sinope-poll-btn" class="btn btn-ghost" type="button">Sonder maintenant</button>
+              <button id="sinope-clear-btn" class="btn btn-ghost" type="button">Supprimer</button>
+              <button id="sinope-poll-btn" class="btn btn-ghost" type="button">Synchroniser</button>
             </div>
           </div>
         </form>
@@ -2407,8 +3064,8 @@
             <div id="daikin-msg" class="hint" style="margin:8px 0" hidden></div>
             <div style="margin-top:14px; display:flex; gap:8px">
               <button id="daikin-save-btn" class="btn btn-primary" type="submit">Se connecter &amp; Enregistrer</button>
-              <button id="daikin-clear-btn" class="btn btn-ghost" type="button">Oublier</button>
-              <button id="daikin-poll-btn" class="btn btn-ghost" type="button">Sonder maintenant</button>
+              <button id="daikin-clear-btn" class="btn btn-ghost" type="button">Supprimer</button>
+              <button id="daikin-poll-btn" class="btn btn-ghost" type="button">Synchroniser</button>
             </div>
           </div>
         </form>
@@ -2457,8 +3114,8 @@
             <div id="hilo-msg" class="hint" style="margin:8px 0" hidden></div>
             <div style="margin-top:14px; display:flex; gap:8px">
               <button id="hilo-save-btn" class="btn btn-primary" type="submit">Se connecter &amp; Enregistrer</button>
-              <button id="hilo-clear-btn" class="btn btn-ghost" type="button">Oublier</button>
-              <button id="hilo-poll-btn" class="btn btn-ghost" type="button">Sonder maintenant</button>
+              <button id="hilo-clear-btn" class="btn btn-ghost" type="button">Supprimer</button>
+              <button id="hilo-poll-btn" class="btn btn-ghost" type="button">Synchroniser</button>
             </div>
           </div>
         </form>
@@ -2515,8 +3172,8 @@
             <div id="thinq-msg" class="hint" style="margin:8px 0" hidden></div>
             <div style="margin-top:14px; display:flex; gap:8px">
               <button id="thinq-save-btn" class="btn btn-primary" type="submit">Vérifier &amp; Enregistrer</button>
-              <button id="thinq-clear-btn" class="btn btn-ghost" type="button">Oublier</button>
-              <button id="thinq-poll-btn" class="btn btn-ghost" type="button">Sonder maintenant</button>
+              <button id="thinq-clear-btn" class="btn btn-ghost" type="button">Supprimer</button>
+              <button id="thinq-poll-btn" class="btn btn-ghost" type="button">Synchroniser</button>
             </div>
           </div>
         </form>
@@ -2578,8 +3235,8 @@
             <div id="midea-msg" class="hint" style="margin:8px 0" hidden></div>
             <div style="margin-top:14px; display:flex; gap:8px">
               <button id="midea-save-btn" class="btn btn-primary" type="submit">Vérifier &amp; Enregistrer</button>
-              <button id="midea-clear-btn" class="btn btn-ghost" type="button">Oublier</button>
-              <button id="midea-poll-btn" class="btn btn-ghost" type="button">Sonder maintenant</button>
+              <button id="midea-clear-btn" class="btn btn-ghost" type="button">Supprimer</button>
+              <button id="midea-poll-btn" class="btn btn-ghost" type="button">Synchroniser</button>
             </div>
           </div>
         </form>
@@ -2685,8 +3342,8 @@
             <div id="tesla-msg" class="hint" style="margin:8px 0" hidden></div>
             <div style="margin-top:14px; display:flex; gap:8px">
               <button id="tesla-save-btn" class="btn btn-primary" type="submit">Vérifier &amp; Enregistrer</button>
-              <button id="tesla-clear-btn" class="btn btn-ghost" type="button">Oublier</button>
-              <button id="tesla-poll-btn" class="btn btn-ghost" type="button">Sonder maintenant</button>
+              <button id="tesla-clear-btn" class="btn btn-ghost" type="button">Supprimer</button>
+              <button id="tesla-poll-btn" class="btn btn-ghost" type="button">Synchroniser</button>
             </div>
           </div>
         </form>
@@ -2729,7 +3386,7 @@
         <form id="ak-form" style="display:flex; gap:8px; align-items:center; flex-wrap:wrap">
           <input id="ak-input" type="password" autocomplete="off" placeholder="sk-ant-…" class="device-select" style="min-width:280px; flex:1" />
           <button class="btn btn-primary" type="submit">Enregistrer &amp; tester</button>
-          <button id="ak-clear" class="btn btn-ghost" type="button">Oublier</button>
+          <button id="ak-clear" class="btn btn-ghost" type="button">Supprimer</button>
         </form>
         <div id="ak-models-block" style="margin-top:18px">
           <h3 style="margin:0 0 6px; font-size:13px; color:var(--text-dim); font-weight:500">Sélection des modèles</h3>
@@ -2790,7 +3447,7 @@
         <form id="oa-form" style="display:flex; gap:8px; align-items:center; flex-wrap:wrap">
           <input id="oa-input" type="password" autocomplete="off" placeholder="sk-…" class="device-select" style="min-width:280px; flex:1" />
           <button class="btn btn-primary" type="submit">Enregistrer &amp; tester</button>
-          <button id="oa-clear" class="btn btn-ghost" type="button">Oublier</button>
+          <button id="oa-clear" class="btn btn-ghost" type="button">Supprimer</button>
         </form>
         <div id="oa-models-block" style="margin-top:18px">
           <h3 style="margin:0 0 6px; font-size:13px; color:var(--text-dim); font-weight:500">Sélection des modèles</h3>
@@ -2865,7 +3522,7 @@
               <span class="settings-hint">Code de devise utilisé pour les rapports financiers (ex. CAD, USD).</span>
             </label>
             <div class="settings-control">
-              <input id="cost-currency" type="text" maxlength="8" style="width:90px" value="USD" />
+              <input id="cost-currency" type="text" maxlength="8" style="width:90px" value="CAD" />
             </div>
           </div>
           <div class="settings-row" id="cost-flat-row">
@@ -2874,7 +3531,7 @@
               <span class="settings-hint">Un tarif unique qui s'applique toute la journée.</span>
             </label>
             <div class="settings-control">
-              <input id="cost-flat-rate" type="number" step="0.0001" min="0" max="5" value="0.30" />
+              <input id="cost-flat-rate" type="number" step="0.0001" min="0" max="5" value="0.1065" />
             </div>
           </div>
           <div class="settings-row" id="cost-holidays-row" hidden>
@@ -2933,8 +3590,8 @@
         <div id="backup-discover-panel" class="backup-discover" hidden>
           <div class="backup-discover-head">
             <strong>Trouvé sur votre réseau</strong>
-            <span id="backup-discover-state" class="hint">Balayage…</span>
-            <button id="backup-discover-rescan" class="btn btn-ghost btn-tiny" type="button">Rebalayer</button>
+            <span id="backup-discover-state" class="hint">Recherche…</span>
+            <button id="backup-discover-rescan" class="btn btn-ghost btn-tiny" type="button">Relancer la recherche</button>
           </div>
           <ul id="backup-discover-list" class="backup-discover-list"></ul>
         </div>
@@ -3139,7 +3796,7 @@
             <button class="btn btn-primary" type="submit">Enregistrer</button>
             <button id="backup-test" class="btn btn-ghost" type="button">Tester la connexion</button>
             <button id="backup-run-now-inline" class="btn btn-ghost" type="button">Sauvegarder maintenant</button>
-            <button id="backup-clear" class="btn btn-ghost" type="button">Oublier</button>
+            <button id="backup-clear" class="btn btn-ghost" type="button">Supprimer</button>
             <span id="backup-creds-msg" class="hint" hidden></span>
           </div>
         </form>
@@ -3308,7 +3965,7 @@
               <div style="margin-top:20px; display:flex; gap:10px; flex-wrap:wrap; align-items:center">
                 <button id="notif-save-btn" class="btn btn-primary" type="submit">Enregistrer les paramètres</button>
                 <button id="notif-test-btn" class="btn btn-ghost" type="button">Envoyer un courriel de test</button>
-                <button id="notif-clear-btn" class="btn btn-ghost" type="button">Oublier / Effacer</button>
+                <button id="notif-clear-btn" class="btn btn-ghost" type="button">Effacer la configuration</button>
               </div>
             </div>
           </form>
@@ -3320,10 +3977,10 @@
   </main>
 
   <footer>
-    Données énergétiques enregistrées dans SQLite
+    Vigie — Domotique &amp; Énergie résidentielle
   </footer>
 
   <script src="/static/sortable.min.js"></script>
-  <script src="/static/app.js?v=16"></script>
+  <script src="/static/app.js?v=24"></script>
 </body>
 </html>

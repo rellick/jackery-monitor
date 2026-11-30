@@ -303,6 +303,8 @@ def _system_prompt() -> str:
         " - Returning zero suggestions is FINE if the system is tracking "
         "well. Say so in `summary`.\n"
         " - target_sunrise_soc_pct must be in [15, 60].\n"
+        " - Write all human-facing fields (`summary`, `reasoning`, and "
+        "anomaly `description`) in clear natural French.\n"
         " - When done, call submit_algorithm_review. Don't keep querying "
         "indefinitely; commit to a diagnosis once the data supports one.\n"
     )

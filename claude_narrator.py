@@ -32,10 +32,11 @@ log = logging.getLogger("claude_narrator")
 MAX_TOKENS = 200
 
 _SYSTEM = (
-    "You explain solar-battery automation decisions in 1-2 plain English "
-    "sentences for a homeowner. No jargon, no preamble. Lead with the "
-    "action and the reason. Mention the relevant numbers (predicted SOC, "
-    "target, deficit) only when they clarify the decision."
+    "Tu expliques les décisions d'automatisation d'une batterie domestique en "
+    "1 ou 2 phrases simples en français pour un propriétaire résidentiel. "
+    "Sans jargon inutile ni préambule. Commence par l'action prise et la raison. "
+    "Mentionne les chiffres pertinents (SOC prévu, cible, déficit) seulement "
+    "lorsqu'ils éclairent la décision."
 )
 
 

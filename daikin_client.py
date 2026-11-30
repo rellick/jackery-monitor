@@ -80,6 +80,55 @@ FAN_SPEED_MAP: dict[int, str] = {
     2: "high",
 }
 
+# fanCirculateDuration code (0..4) -> minutes per hour when in schedule mode (fanCirculate=2)
+FAN_CIRCULATE_DURATION_MAP: dict[int, int] = {
+    0: 60,  # Entire schedule (60 min/h)
+    1: 5,   # 5 min/h
+    2: 15,  # 15 min/h
+    3: 30,  # 30 min/h
+    4: 45,  # 45 min/h
+}
+
+MINUTES_TO_DURATION_CODE: dict[int, int] = {
+    60: 0,
+    5: 1,
+    15: 2,
+    30: 3,
+    45: 4,
+}
+
+
+def _slot_to_hhmm(slot: int | None, default: str = "00:00") -> str:
+    """Convert Daikin 15-minute slot (0..95) into 'HH:MM'."""
+    if slot is None:
+        return default
+    try:
+        s = max(0, min(95, int(slot)))
+        total_min = s * 15
+        return f"{total_min // 60:02d}:{total_min % 60:02d}"
+    except (ValueError, TypeError):
+        return default
+
+
+def _hhmm_to_slot(val: Any, default: int = 0) -> int:
+    """Convert 'HH:MM' string or slot int (0..95) into Daikin 15-minute slot (0..95)."""
+    if val is None:
+        return default
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return max(0, min(95, int(round(val))))
+    s = str(val).strip()
+    if not s:
+        return default
+    if s.isdigit():
+        return max(0, min(95, int(s)))
+    parts = s.split(":")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        h = max(0, min(23, int(parts[0])))
+        m = max(0, min(59, int(parts[1])))
+        slot = int(round((h * 60 + m) / 15.0))
+        return max(0, min(95, slot))
+    return default
+
 
 class DaikinError(IntegrationError, RuntimeError):
     """Base error for Daikin Open/Mobile API failures."""
@@ -474,6 +523,26 @@ class DaikinClient:
         fan = _extract_int(raw_attrs.get("fan")) or 0
         fan_circulate = _extract_int(raw_attrs.get("fanCirculate")) or 0
         fan_circulate_speed = _extract_int(raw_attrs.get("fanCirculateSpeed")) or 0
+        fan_circulate_active = bool(raw_attrs.get("fanCirculateActive") is True)
+        fan_circulate_duration = _extract_int(raw_attrs.get("fanCirculateDuration"))
+        if fan_circulate_duration is None or fan_circulate_duration not in FAN_CIRCULATE_DURATION_MAP:
+            fan_circulate_duration = 0
+        fan_circulate_configured_min = FAN_CIRCULATE_DURATION_MAP.get(fan_circulate_duration, 60)
+        if fan_circulate == 0:
+            fan_circulate_duration_min = 0
+        elif fan_circulate == 1:
+            fan_circulate_duration_min = 60
+        else:
+            fan_circulate_duration_min = fan_circulate_configured_min
+
+        fan_circulate_start_slot = _extract_int(raw_attrs.get("fanCirculateStart"))
+        if fan_circulate_start_slot is None:
+            fan_circulate_start_slot = 0
+        fan_circulate_stop_slot = _extract_int(raw_attrs.get("fanCirculateStop"))
+        if fan_circulate_stop_slot is None:
+            fan_circulate_stop_slot = 95
+        fan_circulate_start_time = _slot_to_hhmm(fan_circulate_start_slot, "00:00")
+        fan_circulate_stop_time = _slot_to_hhmm(fan_circulate_stop_slot, "23:45")
 
         schedule_enabled = bool(raw_attrs.get("schedEnabled") is True or raw_attrs.get("scheduleEnabled") is True)
         geofencing_enabled = bool(raw_attrs.get("geofencingEnabled") is True)
@@ -549,6 +618,10 @@ class DaikinClient:
         location_id = loc_cfg.get("id") if loc_cfg else location_name.lower().replace(" ", "-")
 
         state_details = {
+            "hum_indoor": hum_indoor,
+            "hum_outdoor": hum_outdoor,
+            "heat_setpoint_c": heat_setpoint_c,
+            "cool_setpoint_c": cool_setpoint_c,
             "geofencing_away": geofencing_away,
             "away_heat_setpoint_c": away_heat_sp,
             "away_cool_setpoint_c": away_cool_sp,
@@ -557,6 +630,11 @@ class DaikinClient:
             "fan_demand_pct": fan_demand_pct,
             "fan_cfm": fan_cfm,
             "aux_heat_demand_pct": aux_heat_demand_pct,
+            "fan_circulate": fan_circulate,
+            "fan_circulate_speed": fan_circulate_speed,
+            "fan_circulate_duration": fan_circulate_duration,
+            "fan_circulate_duration_min": fan_circulate_duration_min,
+            "fan_circulate_active": fan_circulate_active,
             "backend": "mobile",
         }
 
@@ -591,6 +669,14 @@ class DaikinClient:
             "fan_circulate_desc": FAN_CIRCULATE_MAP.get(fan_circulate, "off"),
             "fan_circulate_speed": fan_circulate_speed,
             "fan_circulate_speed_desc": FAN_SPEED_MAP.get(fan_circulate_speed, "low"),
+            "fan_circulate_active": fan_circulate_active,
+            "fan_circulate_duration": fan_circulate_duration,
+            "fan_circulate_duration_min": fan_circulate_duration_min,
+            "fan_circulate_configured_min": fan_circulate_configured_min,
+            "fan_circulate_start_slot": fan_circulate_start_slot,
+            "fan_circulate_stop_slot": fan_circulate_stop_slot,
+            "fan_circulate_start_time": fan_circulate_start_time,
+            "fan_circulate_stop_time": fan_circulate_stop_time,
             "schedule_enabled": schedule_enabled,
             "geofencing_enabled": geofencing_enabled,
             "geofencing_away": geofencing_away,
@@ -647,6 +733,26 @@ class DaikinClient:
         fan = _extract_int(raw_attrs.get("fan")) or 0
         fan_circulate = _extract_int(raw_attrs.get("fanCirculate")) or 0
         fan_circulate_speed = _extract_int(raw_attrs.get("fanCirculateSpeed")) or 0
+        fan_circulate_active = bool(raw_attrs.get("fanCirculateActive") is True)
+        fan_circulate_duration = _extract_int(raw_attrs.get("fanCirculateDuration"))
+        if fan_circulate_duration is None or fan_circulate_duration not in FAN_CIRCULATE_DURATION_MAP:
+            fan_circulate_duration = 0
+        fan_circulate_configured_min = FAN_CIRCULATE_DURATION_MAP.get(fan_circulate_duration, 60)
+        if fan_circulate == 0:
+            fan_circulate_duration_min = 0
+        elif fan_circulate == 1:
+            fan_circulate_duration_min = 60
+        else:
+            fan_circulate_duration_min = fan_circulate_configured_min
+
+        fan_circulate_start_slot = _extract_int(raw_attrs.get("fanCirculateStart"))
+        if fan_circulate_start_slot is None:
+            fan_circulate_start_slot = 0
+        fan_circulate_stop_slot = _extract_int(raw_attrs.get("fanCirculateStop"))
+        if fan_circulate_stop_slot is None:
+            fan_circulate_stop_slot = 95
+        fan_circulate_start_time = _slot_to_hhmm(fan_circulate_start_slot, "00:00")
+        fan_circulate_stop_time = _slot_to_hhmm(fan_circulate_stop_slot, "23:45")
 
         schedule_enabled = bool(raw_attrs.get("scheduleEnabled") is True)
         geofencing_enabled = bool(raw_attrs.get("geofencingEnabled") is True)
@@ -691,10 +797,24 @@ class DaikinClient:
             "fan_circulate_desc": FAN_CIRCULATE_MAP.get(fan_circulate, "off"),
             "fan_circulate_speed": fan_circulate_speed,
             "fan_circulate_speed_desc": FAN_SPEED_MAP.get(fan_circulate_speed, "low"),
+            "fan_circulate_active": eq_status == 4,
+            "fan_circulate_duration": 0,
+            "fan_circulate_duration_min": 0 if fan_circulate == 0 else 60,
+            "fan_circulate_configured_min": 60,
+            "fan_circulate_start_slot": 0,
+            "fan_circulate_stop_slot": 95,
+            "fan_circulate_start_time": "00:00",
+            "fan_circulate_stop_time": "23:45",
             "schedule_enabled": schedule_enabled,
             "geofencing_enabled": geofencing_enabled,
             "geofencing_away": False,
-            "state_details": {"backend": "open_api"},
+            "state_details": {
+                "hum_indoor": hum_indoor,
+                "hum_outdoor": hum_outdoor,
+                "heat_setpoint_c": heat_setpoint_c,
+                "cool_setpoint_c": cool_setpoint_c,
+                "backend": "open_api",
+            },
             "backend": "open_api",
             "air_clean": self.get_air_clean_state(dev_id),
             "power_w": power_w,
@@ -1015,36 +1135,95 @@ class DaikinClient:
         device_id: str,
         fan_circulate: int,
         fan_circulate_speed: int = 0,
+        fan_circulate_duration: int | None = None,
+        fan_circulate_duration_min: int | None = None,
+        fan_circulate_start: str | int | None = None,
+        fan_circulate_stop: str | int | None = None,
     ) -> dict[str, Any]:
-        """Update fan circulate mode (0: off, 1: always on, 2: schedule) and speed (0: low, 1: med, 2: high)."""
+        """Update fan circulate mode (0: off, 1: always on, 2: schedule), speed (0: low, 1: med, 2: high),
+        hourly duration (0: 60m, 1: 5m, 2: 15m, 3: 30m, 4: 45m), and schedule window."""
         did = str(device_id)
         cached = self._cached_devices.get(did)
         creds = daikin_creds.load() or {}
+
+        circ = max(0, min(2, int(fan_circulate)))
+        spd = max(0, min(2, int(fan_circulate_speed)))
+        dur_code: int | None = None
+
+        if fan_circulate_duration_min is not None:
+            d_min = int(fan_circulate_duration_min)
+            if d_min <= 0:
+                circ = 0
+            elif d_min in MINUTES_TO_DURATION_CODE and d_min < 60:
+                circ = 2
+                dur_code = MINUTES_TO_DURATION_CODE[d_min]
+            elif d_min >= 60:
+                if circ == 2:
+                    dur_code = 0
+                else:
+                    circ = 1
+                    dur_code = 0
+
+        if fan_circulate_duration is not None:
+            dur_code = max(0, min(4, int(fan_circulate_duration)))
+
+        start_slot: int | None = None
+        stop_slot: int | None = None
+        if fan_circulate_start is not None:
+            start_slot = _hhmm_to_slot(fan_circulate_start, default=0)
+        if fan_circulate_stop is not None:
+            stop_slot = _hhmm_to_slot(fan_circulate_stop, default=95)
+
+        def _update_cached_fan(c_dict: dict[str, Any]) -> None:
+            c_dict["fan_circulate"] = circ
+            c_dict["fan_circulate_desc"] = FAN_CIRCULATE_MAP.get(circ, "off")
+            c_dict["fan_circulate_speed"] = spd
+            c_dict["fan_circulate_speed_desc"] = FAN_SPEED_MAP.get(spd, "low")
+            if dur_code is not None:
+                c_dict["fan_circulate_duration"] = dur_code
+                c_dict["fan_circulate_configured_min"] = FAN_CIRCULATE_DURATION_MAP.get(dur_code, 60)
+            cur_conf_min = c_dict.get("fan_circulate_configured_min", 60)
+            if circ == 0:
+                c_dict["fan_circulate_duration_min"] = 0
+            elif circ == 1:
+                c_dict["fan_circulate_duration_min"] = 60
+            else:
+                c_dict["fan_circulate_duration_min"] = cur_conf_min
+            if start_slot is not None:
+                c_dict["fan_circulate_start_slot"] = start_slot
+                c_dict["fan_circulate_start_time"] = _slot_to_hhmm(start_slot, "00:00")
+            if stop_slot is not None:
+                c_dict["fan_circulate_stop_slot"] = stop_slot
+                c_dict["fan_circulate_stop_time"] = _slot_to_hhmm(stop_slot, "23:45")
+            c_dict["last_update_ts"] = time.time()
 
         # 1. Try Mobile API
         if creds.get("password"):
             try:
                 url = MOBILE_DEVICE_DATA_URL.format(device_id=did)
-                mobile_payload = {
-                    "fanCirculate": int(fan_circulate),
-                    "fanCirculateSpeed": int(fan_circulate_speed),
+                mobile_payload: dict[str, Any] = {
+                    "fanCirculate": circ,
+                    "fanCirculateSpeed": spd,
                 }
+                if dur_code is not None:
+                    mobile_payload["fanCirculateDuration"] = dur_code
+                if start_slot is not None:
+                    mobile_payload["fanCirculateStart"] = start_slot
+                if stop_slot is not None:
+                    mobile_payload["fanCirculateStop"] = stop_slot
+
                 res = await self._request_mobile("PUT", url, json_data=mobile_payload)
                 if res.status_code == 200:
                     if cached:
-                        cached["fan_circulate"] = int(fan_circulate)
-                        cached["fan_circulate_desc"] = FAN_CIRCULATE_MAP.get(int(fan_circulate), "off")
-                        cached["fan_circulate_speed"] = int(fan_circulate_speed)
-                        cached["fan_circulate_speed_desc"] = FAN_SPEED_MAP.get(int(fan_circulate_speed), "low")
-                        cached["last_update_ts"] = time.time()
+                        _update_cached_fan(cached)
                     return {"ok": True, "payload": mobile_payload, "backend": "mobile"}
             except Exception as e:
                 log.warning("Mobile set_fan failed (%s); trying Open API", e)
 
         # 2. Open API Fallback
-        payload = {
-            "fanCirculate": int(fan_circulate),
-            "fanCirculateSpeed": int(fan_circulate_speed),
+        payload: dict[str, Any] = {
+            "fanCirculate": circ,
+            "fanCirculateSpeed": spd,
         }
         url = DEVICE_FAN_URL.format(device_id=did)
         res = await self._request("PUT", url, json_data=payload)
@@ -1052,11 +1231,7 @@ class DaikinClient:
             raise DaikinTransientError(f"Failed to update fan settings: HTTP {res.status_code} {res.text}")
 
         if cached:
-            cached["fan_circulate"] = int(fan_circulate)
-            cached["fan_circulate_desc"] = FAN_CIRCULATE_MAP.get(int(fan_circulate), "off")
-            cached["fan_circulate_speed"] = int(fan_circulate_speed)
-            cached["fan_circulate_speed_desc"] = FAN_SPEED_MAP.get(int(fan_circulate_speed), "low")
-            cached["last_update_ts"] = time.time()
+            _update_cached_fan(cached)
 
         return {"ok": True, "payload": payload, "backend": "open_api"}
 
@@ -1115,6 +1290,7 @@ class DaikinClient:
             "remaining_s": rem_s,
             "previous_fan_circulate": job.get("previous_fan_circulate", 0),
             "previous_fan_circulate_speed": job.get("previous_fan_circulate_speed", 0),
+            "previous_fan_circulate_duration": job.get("previous_fan_circulate_duration", 0),
         }
 
     async def _air_clean_timer_worker(self, device_id: str, sleep_s: float) -> None:
@@ -1137,7 +1313,7 @@ class DaikinClient:
             return
 
         now = time.time()
-        to_revert: list[tuple[str, int, int]] = []
+        to_revert: list[tuple[str, int, int, int | None]] = []
 
         for did, job in list(saved_jobs.items()):
             if not isinstance(job, dict):
@@ -1145,10 +1321,12 @@ class DaikinClient:
             expires_at = float(job.get("expires_at", 0))
             prev_circ = int(job.get("previous_fan_circulate", 0))
             prev_speed = int(job.get("previous_fan_circulate_speed", 0))
+            prev_dur = job.get("previous_fan_circulate_duration")
+            prev_dur_int = int(prev_dur) if prev_dur is not None else None
 
             if now >= expires_at:
                 log.info("Daikin air clean expired while offline for %s; queuing fan revert...", did)
-                to_revert.append((did, prev_circ, prev_speed))
+                to_revert.append((did, prev_circ, prev_speed, prev_dur_int))
             else:
                 rem_s = expires_at - now
                 log.info("Resuming Daikin air clean timer for %s (%.0fs remaining)...", did, rem_s)
@@ -1159,9 +1337,9 @@ class DaikinClient:
 
         self._save_air_clean_jobs()
 
-        for did, prev_circ, prev_speed in to_revert:
+        for did, prev_circ, prev_speed, prev_dur_int in to_revert:
             try:
-                await self.set_fan(did, prev_circ, prev_speed)
+                await self.set_fan(did, prev_circ, prev_speed, fan_circulate_duration=prev_dur_int)
             except Exception as e:
                 log.warning("Failed reverting expired air clean for %s: %s", did, e)
 
@@ -1177,6 +1355,7 @@ class DaikinClient:
         if existing_job:
             prev_circ = existing_job.get("previous_fan_circulate", 0)
             prev_speed = existing_job.get("previous_fan_circulate_speed", 0)
+            prev_dur = existing_job.get("previous_fan_circulate_duration", 0)
             old_task = self._air_clean_tasks.pop(did, None)
             if old_task and not old_task.done():
                 old_task.cancel()
@@ -1185,14 +1364,17 @@ class DaikinClient:
             if cached:
                 prev_circ = cached.get("fan_circulate", 0)
                 prev_speed = cached.get("fan_circulate_speed", 0)
+                prev_dur = cached.get("fan_circulate_duration", 0)
             else:
                 try:
                     attrs = await self.fetch_device_info(did)
                     prev_circ = _extract_int(attrs.get("fanCirculate")) or 0
                     prev_speed = _extract_int(attrs.get("fanCirculateSpeed")) or 0
+                    prev_dur = _extract_int(attrs.get("fanCirculateDuration")) or 0
                 except Exception:
                     prev_circ = 0
                     prev_speed = 0
+                    prev_dur = 0
 
         await self.set_fan(did, fan_circulate=1, fan_circulate_speed=1)
 
@@ -1205,6 +1387,7 @@ class DaikinClient:
             "expires_at": now + duration_s,
             "previous_fan_circulate": int(prev_circ),
             "previous_fan_circulate_speed": int(prev_speed),
+            "previous_fan_circulate_duration": int(prev_dur),
         }
         self._air_clean_jobs[did] = job
         self._save_air_clean_jobs()
@@ -1242,8 +1425,10 @@ class DaikinClient:
         if job and revert_fan:
             prev_circ = int(job.get("previous_fan_circulate", 0))
             prev_speed = int(job.get("previous_fan_circulate_speed", 0))
+            prev_dur = job.get("previous_fan_circulate_duration")
+            prev_dur_int = int(prev_dur) if prev_dur is not None else None
             try:
-                await self.set_fan(did, prev_circ, prev_speed)
+                await self.set_fan(did, prev_circ, prev_speed, fan_circulate_duration=prev_dur_int)
             except Exception as e:
                 log.warning("Failed reverting fan settings on air clean stop for %s: %s", did, e)
 

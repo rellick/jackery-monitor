@@ -532,6 +532,19 @@ def test_sinope_history_endpoints(app, client):
     assert "power_w" in j_dev["history"][0]
 
 
+def test_sinope_valve_route(app, client, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    mock_set_valve = AsyncMock(return_value={"ok": True, "device_id": "567223", "is_closed": True, "valve_status": "closed"})
+    monkeypatch.setattr(app.state.sinope, "set_valve_state", mock_set_valve)
+
+    r_post = client.post("/api/sinope/device/sinope_567223/valve", json={"is_closed": True})
+    assert r_post.status_code == 200
+    assert r_post.json()["ok"] is True
+    assert r_post.json()["is_closed"] is True
+    mock_set_valve.assert_called_once_with("sinope_567223", True)
+
+
 def test_notifications_routes(app, client, monkeypatch):
     from unittest.mock import AsyncMock
     import notifications
@@ -578,6 +591,52 @@ def test_notifications_routes(app, client, monkeypatch):
     assert r_del.json()["ok"] is True
     assert r_del.json()["config"]["has_password"] is False
     assert r_del.json()["config"]["is_configured"] is False
+
+
+def test_sinope_outdoor_maison_preset_and_execution(app, client, monkeypatch):
+    """Verify POST /api/automation/presets/sinope_outdoor_maison creates both hysteresis rules
+    scoped strictly to Maison (excluding Chalet) and executes end-to-end."""
+    import asyncio
+    import locations
+
+    locations.save_locations([
+        {"id": "maison", "name": "Maison", "sinope_occupancy_mode": "home", "occupancy_mode": "home"},
+        {"id": "chalet", "name": "Chalet", "sinope_occupancy_mode": "home", "occupancy_mode": "home"},
+    ])
+    outdoor_ref = {"temp": 11.5}
+    monkeypatch.setattr(app.state.daikin, "get_cached_devices", lambda loc_id=None: [
+        {"id": "daikin_1", "location_id": "maison", "online": True, "temp_outdoor_c": outdoor_ref["temp"]},
+        {"id": "daikin_2", "location_id": "chalet", "online": True, "temp_outdoor_c": 18.0},
+    ])
+
+    res = client.post("/api/automation/presets/sinope_outdoor_maison")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["ok"] is True
+    assert data["created_count"] == 2
+
+    rules_by_id = {r["id"]: r for r in data["rules"]}
+    assert rules_by_id["sinope_maison_away_10c"]["sinope_location_id"] == "maison"
+    assert rules_by_id["sinope_maison_away_10c"]["action"] == "away"
+    assert rules_by_id["sinope_maison_home_5c"]["sinope_location_id"] == "maison"
+    assert rules_by_id["sinope_maison_home_5c"]["action"] == "home"
+
+    # Evaluate at 11.5 °C -> Maison switches to 'away', Chalet stays 'home'
+    asyncio.run(app._evaluate_automations_now())
+    assert locations.get_location("maison")["sinope_occupancy_mode"] == "away"
+    assert locations.get_location("chalet")["sinope_occupancy_mode"] == "home"
+
+    # Hysteresis band at 7.0 °C -> Maison stays 'away'
+    outdoor_ref["temp"] = 7.0
+    asyncio.run(app._evaluate_automations_now())
+    assert locations.get_location("maison")["sinope_occupancy_mode"] == "away"
+
+    # Cold drop to 4.2 °C (< 5 °C) -> Maison switches back to 'home'
+    outdoor_ref["temp"] = 4.2
+    asyncio.run(app._evaluate_automations_now())
+    assert locations.get_location("maison")["sinope_occupancy_mode"] == "home"
+    assert locations.get_location("chalet")["sinope_occupancy_mode"] == "home"
+
 
 
 

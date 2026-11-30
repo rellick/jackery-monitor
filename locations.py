@@ -31,7 +31,7 @@ DEFAULT_LOCATIONS: list[dict[str, Any]] = [
         "id": "maison",
         "name": "Maison",
         "neviweb_name": "Maison",
-        "plan_id": "hq-tarif-d-tdt",
+        "plan_id": "hq-tarif-flex-d",
         "is_default": True,
         "assigned_jackerys": [],
         "occupancy_mode": "home",
@@ -280,6 +280,24 @@ def set_occupancy_mode(
     if saved_daikin_home is not None:
         updates["saved_daikin_home"] = dict(saved_daikin_home)
     return upsert_location(updates)
+
+
+def sync_daikin_location_mode(
+    location_id_or_name: str,
+    daikin_mode: str,
+) -> dict[str, Any] | None:
+    """Sync a location's Daikin occupancy mode ('home' / 'away') from Daikin cloud/thermostat."""
+    loc = get_location(location_id_or_name)
+    if not loc:
+        loc = location_for_name(location_id_or_name)
+    if not loc:
+        return None
+    mode_norm = (daikin_mode or "").strip().lower()
+    if mode_norm not in ("home", "away"):
+        return loc
+    if loc.get("daikin_occupancy_mode") != mode_norm:
+        return upsert_location({"id": loc["id"], "daikin_occupancy_mode": mode_norm})
+    return loc
 
 
 def sync_neviweb_location_state(

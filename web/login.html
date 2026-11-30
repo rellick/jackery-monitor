@@ -231,7 +231,7 @@
 
       function validateCreds(c) {
         if (!c.host || !c.share || !c.username || !c.password) {
-          rsShowError('Fill in host, share, username, and password.');
+          rsShowError('Veuillez remplir l\'hôte, le partage, le nom d\'utilisateur et le mot de passe.');
           return false;
         }
         return true;
@@ -243,7 +243,7 @@
         if (!validateCreds(creds)) return;
         const btn = $('rs-test');
         btn.disabled = true;
-        const orig = btn.textContent; btn.textContent = 'Testing…';
+        const orig = btn.textContent; btn.textContent = 'Test en cours…';
         try {
           const r = await fetch('/api/backup/setup_restore/test', {
             method: 'POST',
@@ -253,12 +253,12 @@
           const j = await r.json();
           if (j.ok) {
             const ms = (j.latency_ms != null) ? ` (${j.latency_ms} ms)` : '';
-            rsShowInfo(`Mount + write probe OK${ms}.`);
+            rsShowInfo(`Connexion et écriture réussies${ms}.`);
           } else {
-            rsShowError('Failed: ' + (j.error || 'unknown'));
+            rsShowError('Échec : ' + (j.error || 'erreur inconnue'));
           }
         } catch (err) {
-          rsShowError('Failed: ' + (err.message || err));
+          rsShowError('Échec : ' + (err.message || err));
         } finally {
           btn.disabled = false; btn.textContent = orig;
         }
@@ -272,7 +272,7 @@
         if (!validateCreds(creds)) return;
         const btn = $('rs-list');
         btn.disabled = true;
-        const orig = btn.textContent; btn.textContent = 'Loading…';
+        const orig = btn.textContent; btn.textContent = 'Chargement…';
         try {
           const r = await fetch('/api/backup/setup_restore/snapshots', {
             method: 'POST',
@@ -283,14 +283,14 @@
           if (!r.ok) throw new Error(j.detail || j.error || ('HTTP ' + r.status));
           const snaps = j.snapshots || [];
           if (!snaps.length) {
-            rsShowError('No snapshots found at that destination.');
+            rsShowError('Aucun instantané trouvé à cet emplacement.');
             return;
           }
           renderSnapshots(snaps);
           $('restore-step-creds').hidden = true;
           $('restore-step-pick').hidden = false;
         } catch (err) {
-          rsShowError('Failed: ' + (err.message || err));
+          rsShowError('Échec : ' + (err.message || err));
         } finally {
           btn.disabled = false; btn.textContent = orig;
         }
@@ -319,11 +319,11 @@
           row.style.cssText = 'text-align:left; justify-content:flex-start; padding:10px 12px; line-height:1.4';
           if (!s.valid) {
             row.disabled = true;
-            row.innerHTML = `<div><strong>${escapeHtml(s.dir)}</strong></div><div class="hint" style="font-size:11px">Invalid: ${escapeHtml(s.error || '?')}</div>`;
+            row.innerHTML = `<div><strong>${escapeHtml(s.dir)}</strong></div><div class="hint" style="font-size:11px">Invalide : ${escapeHtml(s.error || '?')}</div>`;
           } else {
             const bytes = s.total_bytes ? humanBytes(s.total_bytes) : '—';
             const files = (s.files || []).length;
-            row.innerHTML = `<div><strong>${escapeHtml(s.iso || s.dir)}</strong></div><div class="hint" style="font-size:11px">${files} files · ${bytes}</div>`;
+            row.innerHTML = `<div><strong>${escapeHtml(s.iso || s.dir)}</strong></div><div class="hint" style="font-size:11px">${files} fichier${files > 1 ? 's' : ''} · ${bytes}</div>`;
             row.addEventListener('click', () => goConfirm(s));
           }
           wrap.appendChild(row);
@@ -331,10 +331,10 @@
       }
 
       function humanBytes(n) {
-        if (n < 1024) return n + ' B';
-        if (n < 1024*1024) return (n/1024).toFixed(1) + ' KB';
-        if (n < 1024*1024*1024) return (n/(1024*1024)).toFixed(1) + ' MB';
-        return (n/(1024*1024*1024)).toFixed(2) + ' GB';
+        if (n < 1024) return n + ' o';
+        if (n < 1024*1024) return (n/1024).toFixed(1).replace('.', ',') + ' Ko';
+        if (n < 1024*1024*1024) return (n/(1024*1024)).toFixed(1).replace('.', ',') + ' Mo';
+        return (n/(1024*1024*1024)).toFixed(2).replace('.', ',') + ' Go';
       }
 
       $('rs-back').addEventListener('click', () => {
@@ -346,8 +346,9 @@
         _pickedSnapshot = snap;
         $('restore-step-pick').hidden = true;
         $('restore-step-confirm').hidden = false;
+        const count = (snap.files || []).length;
         $('rs-confirm-sub').innerHTML =
-          `Restore <strong>${escapeHtml(snap.iso || snap.dir)}</strong>? This writes the snapshot's ${(snap.files || []).length} files into <code>/data</code> and replaces anything already there. Your existing user account (if any) is overwritten by the one from the backup.`;
+          `Restaurer <strong>${escapeHtml(snap.iso || snap.dir)}</strong> ? Cette opération copie les ${count} fichier${count > 1 ? 's' : ''} de l'instantané dans <code>/data</code> et remplace les données existantes (y compris le compte utilisateur, le cas échéant).`;
       }
 
       $('rs-confirm-back').addEventListener('click', () => {
@@ -361,7 +362,7 @@
         errBox.hidden = true;
         const btn = $('rs-confirm-go');
         btn.disabled = true;
-        const orig = btn.textContent; btn.textContent = 'Restoring…';
+        const orig = btn.textContent; btn.textContent = 'Restauration…';
         try {
           const creds = readCreds();
           const body = Object.assign({}, creds, {
@@ -378,7 +379,7 @@
           $('restore-step-confirm').hidden = true;
           $('restore-step-done').hidden = false;
         } catch (err) {
-          errBox.textContent = 'Failed: ' + (err.message || err);
+          errBox.textContent = 'Échec : ' + (err.message || err);
           errBox.hidden = false;
         } finally {
           btn.disabled = false; btn.textContent = orig;

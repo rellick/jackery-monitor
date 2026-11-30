@@ -916,3 +916,378 @@ async def test_engine_fires_when_device_goes_offline(engine_with_fake_kasa):
     assert len(calls) == 2
 
 
+# ---------- Peak Event (Hilo / Hydro-Québec Flex D) tests ----------
+def test_resolve_peak_event_phases_and_matching():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from automation import _matches, resolve_peak_event_phases
+
+    tz = ZoneInfo("America/Toronto")
+    # Challenge on 2026-01-15 PM:
+    # preheat: 14:00 - 16:00 EST
+    # reduction (active): 16:00 - 20:00 EST
+    # recovery: 20:00 - 21:00 EST
+    ch_pm = {
+        "id": "ev_pm_1",
+        "location_id": "maison",
+        "period": "PM",
+        "progress": "scheduled",
+        "phases": {
+            "preheat_start": datetime(2026, 1, 15, 14, 0, tzinfo=tz).isoformat(),
+            "preheat_end": datetime(2026, 1, 15, 16, 0, tzinfo=tz).isoformat(),
+            "reduction_start": datetime(2026, 1, 15, 16, 0, tzinfo=tz).isoformat(),
+            "reduction_end": datetime(2026, 1, 15, 20, 0, tzinfo=tz).isoformat(),
+            "recovery_start": datetime(2026, 1, 15, 20, 0, tzinfo=tz).isoformat(),
+            "recovery_end": datetime(2026, 1, 15, 21, 0, tzinfo=tz).isoformat(),
+        },
+    }
+
+    # 1. At 10:00 EST (4h before preheat, 6h before reduction) -> scheduled & upcoming
+    ts_10h = datetime(2026, 1, 15, 10, 0, tzinfo=tz).timestamp()
+    st_10h = resolve_peak_event_phases([ch_pm], now_ts=ts_10h)
+    assert st_10h["scheduled"] is True
+    assert st_10h["upcoming"] is True
+    assert st_10h["preheat"] is False
+    assert st_10h["active"] is False
+    assert st_10h["none"] is False
+
+    # 2. At 14:30 EST (inside preheat window) -> preheat=True, scheduled=True, none=False
+    ts_14h30 = datetime(2026, 1, 15, 14, 30, tzinfo=tz).timestamp()
+    st_14h30 = resolve_peak_event_phases([ch_pm], now_ts=ts_14h30)
+    assert st_14h30["preheat"] is True
+    assert st_14h30["active"] is False
+    assert st_14h30["scheduled"] is True
+    assert st_14h30["none"] is False
+
+    # 3. At 17:00 EST (inside reduction window) -> active=True, preheat=False
+    ts_17h = datetime(2026, 1, 15, 17, 0, tzinfo=tz).timestamp()
+    st_17h = resolve_peak_event_phases([ch_pm], now_ts=ts_17h)
+    assert st_17h["active"] is True
+    assert st_17h["preheat"] is False
+    assert st_17h["recovery"] is False
+    assert st_17h["none"] is False
+
+    # 4. At 20:15 EST (inside recovery window) -> recovery=True, active=False, scheduled=False
+    ts_20h15 = datetime(2026, 1, 15, 20, 15, tzinfo=tz).timestamp()
+    st_20h15 = resolve_peak_event_phases([ch_pm], now_ts=ts_20h15)
+    assert st_20h15["recovery"] is True
+    assert st_20h15["active"] is False
+    assert st_20h15["scheduled"] is False
+    assert st_20h15["none"] is True
+
+    # 5. At 21:30 EST (after recovery) -> none=True
+    ts_21h30 = datetime(2026, 1, 15, 21, 30, tzinfo=tz).timestamp()
+    st_21h30 = resolve_peak_event_phases([ch_pm], now_ts=ts_21h30)
+    assert st_21h30["none"] is True
+    assert st_21h30["active"] is False
+    assert st_21h30["scheduled"] is False
+
+    # Verify _matches integration with peak_event condition
+    rule_active = {"conditions": [{"type": "peak_event", "operator": "=", "value": "active"}]}
+    assert _matches(rule_active, None, now_ts=ts_17h, hilo_challenges=[ch_pm]) is True
+    assert _matches(rule_active, None, now_ts=ts_14h30, hilo_challenges=[ch_pm]) is False
+
+    rule_not_scheduled = {"conditions": [{"type": "peak_event", "operator": "!=", "value": "scheduled"}]}
+    assert _matches(rule_not_scheduled, None, now_ts=ts_10h, hilo_challenges=[ch_pm]) is False
+    assert _matches(rule_not_scheduled, None, now_ts=ts_21h30, hilo_challenges=[ch_pm]) is True
+
+
+@pytest.mark.asyncio
+async def test_peak_event_full_lifecycle_actions(isolated_data, monkeypatch):
+    """Verify the full lifecycle of peak event rules:
+    - Scheduled -> Jackery 100% (battery_saving=0)
+    - Preheat -> Daikin +2°C offset
+    - Active -> Daikin -4°C offset, Dehumidifiers OFF, Kasa plug OFF
+    - Recovery / End -> Daikin restore, Dehumidifiers restore, Jackery 85% (battery_saving=1)
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import automation
+    import kasa_client
+
+    tz = ZoneInfo("America/Toronto")
+    kasa_calls: list[tuple[str, bool]] = []
+    jackery_calls: list[tuple[str, int, str | None]] = []
+    daikin_temp_calls: list[tuple[str, float, str | None]] = []
+    midea_calls: list[tuple[str, str | None]] = []
+
+    async def fake_kasa(host: str, on: bool):
+        kasa_calls.append((host, on))
+        return {"host": host, "on": on}
+
+    async def fake_jackery(setting: str, val: int, *, device_sn: str | None = None):
+        jackery_calls.append((setting, val, device_sn))
+        return {"ok": True}
+
+    async def fake_daikin_temp(rule: dict):
+        mode = rule.get("daikin_temp_mode") or "offset"
+        val = float(rule.get("daikin_temp_delta") or rule.get("daikin_temp_setpoint") or 0.0)
+        daikin_temp_calls.append((mode, val, rule.get("daikin_device_id")))
+        return {"ok": True}
+
+    async def fake_midea(rule: dict):
+        midea_calls.append((rule.get("action") or "off", rule.get("midea_device_id")))
+        return {"ok": True}
+
+    monkeypatch.setattr(kasa_client, "set_state", fake_kasa)
+
+    eng = automation.AutomationEngine(
+        device_setting_setter=fake_jackery,
+        daikin_temp_setter=fake_daikin_temp,
+        midea_setter=fake_midea,
+    )
+
+    # Register rules matching the user's scenarios
+    eng.upsert({
+        "id": "peak_jackery_100",
+        "name": "Jackery 100% when scheduled",
+        "action_type": "jackery_setting",
+        "setting": "battery_saving",
+        "action": "off",
+        "jackery_device_sn": "all",
+        "conditions": [{"type": "peak_event", "operator": "=", "value": "scheduled"}],
+    })
+    eng.upsert({
+        "id": "peak_jackery_85_during_peak",
+        "name": "Jackery 85% during peak active",
+        "action_type": "jackery_setting",
+        "setting": "battery_saving",
+        "action": "on",
+        "jackery_device_sn": "all",
+        "conditions": [{"type": "peak_event", "operator": "=", "value": "active"}],
+    })
+    eng.upsert({
+        "id": "peak_jackery_85",
+        "name": "Jackery 85% when not scheduled",
+        "action_type": "jackery_setting",
+        "setting": "battery_saving",
+        "action": "on",
+        "jackery_device_sn": "all",
+        "conditions": [{"type": "peak_event", "operator": "=", "value": "none"}],
+    })
+    eng.upsert({
+        "id": "peak_daikin_preheat",
+        "name": "Daikin +2C preheat",
+        "action_type": "daikin_temp",
+        "daikin_temp_mode": "offset",
+        "daikin_temp_c": 2.0,
+        "daikin_device_id": "all",
+        "conditions": [{"type": "peak_event", "operator": "=", "value": "preheat"}],
+    })
+    eng.upsert({
+        "id": "peak_daikin_reduce",
+        "name": "Daikin -4C active",
+        "action_type": "daikin_temp",
+        "daikin_temp_mode": "offset",
+        "daikin_temp_c": -4.0,
+        "daikin_device_id": "all",
+        "conditions": [{"type": "peak_event", "operator": "=", "value": "active"}],
+    })
+    eng.upsert({
+        "id": "peak_daikin_restore",
+        "name": "Daikin restore on recovery",
+        "action_type": "daikin_temp",
+        "daikin_temp_mode": "restore",
+        "daikin_temp_c": 0.0,
+        "daikin_device_id": "all",
+        "conditions": [{"type": "peak_event", "operator": "=", "value": "recovery"}],
+    })
+    eng.upsert({
+        "id": "peak_midea_off",
+        "name": "Dehumidifiers off",
+        "action_type": "midea_dehumidifier",
+        "action": "off",
+        "midea_device_id": "all",
+        "conditions": [{"type": "peak_event", "operator": "=", "value": "active"}],
+    })
+    eng.upsert({
+        "id": "peak_midea_restore",
+        "name": "Dehumidifiers restore",
+        "action_type": "midea_dehumidifier",
+        "action": "restore",
+        "midea_device_id": "all",
+        "conditions": [{"type": "peak_event", "operator": "=", "value": "recovery"}],
+    })
+    eng.upsert({
+        "id": "peak_kasa_off",
+        "name": "Kasa plug off",
+        "action_type": "kasa_plug",
+        "action": "off",
+        "kasa_host": "192.168.86.58",
+        "conditions": [{"type": "peak_event", "operator": "=", "value": "active"}],
+    })
+
+    ch_pm = {
+        "id": "ev_pm_1",
+        "location_id": "maison",
+        "period": "PM",
+        "progress": "scheduled",
+        "phases": {
+            "preheat_start": datetime(2026, 1, 15, 14, 0, tzinfo=tz).isoformat(),
+            "preheat_end": datetime(2026, 1, 15, 16, 0, tzinfo=tz).isoformat(),
+            "reduction_start": datetime(2026, 1, 15, 16, 0, tzinfo=tz).isoformat(),
+            "reduction_end": datetime(2026, 1, 15, 20, 0, tzinfo=tz).isoformat(),
+            "recovery_start": datetime(2026, 1, 15, 20, 0, tzinfo=tz).isoformat(),
+            "recovery_end": datetime(2026, 1, 15, 21, 0, tzinfo=tz).isoformat(),
+        },
+    }
+
+    # Step 1: 09:00 EST — event is scheduled -> Jackery 100% (battery_saving=0) fires
+    ts_09h = datetime(2026, 1, 15, 9, 0, tzinfo=tz).timestamp()
+    await eng.evaluate({}, now_ts=ts_09h, hilo_challenges=[ch_pm])
+    assert jackery_calls == [("battery_saving", 0, "all")]
+    assert daikin_temp_calls == []
+
+    # Step 2: 14:05 EST — preheat starts -> Daikin +2°C fires
+    ts_14h05 = datetime(2026, 1, 15, 14, 5, tzinfo=tz).timestamp()
+    await eng.evaluate({}, now_ts=ts_14h05, hilo_challenges=[ch_pm])
+    assert daikin_temp_calls == [("offset", 2.0, "all")]
+
+    # Step 3: 16:01 EST — peak event active -> Daikin -4°C, Midea OFF, Kasa OFF, Jackery 85% fire!
+    ts_16h01 = datetime(2026, 1, 15, 16, 1, tzinfo=tz).timestamp()
+    await eng.evaluate({}, now_ts=ts_16h01, hilo_challenges=[ch_pm])
+    assert daikin_temp_calls[-1] == ("offset", -4.0, "all")
+    assert midea_calls == [("off", "all")]
+    assert kasa_calls == [("192.168.86.58", False)]
+    assert jackery_calls[-1] == ("battery_saving", 1, "all")
+
+    # Step 4: 20:01 EST — recovery starts, no more events scheduled -> Daikin restore, Midea restore, Jackery stays 85%
+    ts_20h01 = datetime(2026, 1, 15, 20, 1, tzinfo=tz).timestamp()
+    await eng.evaluate({}, now_ts=ts_20h01, hilo_challenges=[ch_pm])
+    assert daikin_temp_calls[-1] == ("restore", 0.0, "all")
+    assert midea_calls[-1] == ("restore", "all")
+    # Jackery already at 85% during active peak, so none rule does not need to duplicate unless edge transitions
+    assert jackery_calls[-1] == ("battery_saving", 1, "all")
+
+    # Step 5: If a new challenge is scheduled for tomorrow -> Jackery 100% fires again!
+    ch_next_day = {
+        "id": "ev_am_tomorrow",
+        "location_id": "maison",
+        "period": "AM",
+        "progress": "scheduled",
+        "phases": {
+            "preheat_start": datetime(2026, 1, 16, 4, 0, tzinfo=tz).isoformat(),
+            "preheat_end": datetime(2026, 1, 16, 6, 0, tzinfo=tz).isoformat(),
+            "reduction_start": datetime(2026, 1, 16, 6, 0, tzinfo=tz).isoformat(),
+            "reduction_end": datetime(2026, 1, 16, 10, 0, tzinfo=tz).isoformat(),
+            "recovery_start": datetime(2026, 1, 16, 10, 0, tzinfo=tz).isoformat(),
+            "recovery_end": datetime(2026, 1, 16, 11, 0, tzinfo=tz).isoformat(),
+        },
+    }
+    ts_21h15 = datetime(2026, 1, 15, 21, 15, tzinfo=tz).timestamp()
+    await eng.evaluate({}, now_ts=ts_21h15, hilo_challenges=[ch_next_day])
+    assert jackery_calls[-1] == ("battery_saving", 0, "all")
+
+
+# ---------- Outdoor Temperature & Sinopé Maison Hysteresis tests ----------
+def test_sinope_mode_and_outdoor_temp_validation(isolated_data):
+    import automation
+
+    r_away = automation._validate({
+        "id": "sinope_maison_away_10c",
+        "name": "Douceur extérieure (>= 10 C)",
+        "conditions": [{"type": "outdoor_temp", "operator": ">=", "value": 10, "location_id": "maison"}],
+        "action_type": "sinope_mode",
+        "sinope_location_id": "maison",
+        "sinope_location_name": "Maison",
+        "action": "away",
+    })
+    assert r_away["action_type"] == "sinope_mode"
+    assert r_away["action"] == "away"
+    assert r_away["sinope_location_id"] == "maison"
+    assert r_away["conditions"][0]["type"] == "outdoor_temp"
+    assert r_away["conditions"][0]["location_id"] == "maison"
+    assert r_away["conditions"][0]["value"] == 10.0
+
+    # Reject "all" so Chalet can never be targeted by wildcard
+    with pytest.raises(automation.AutomationError):
+        automation._validate({
+            "name": "Bad wildcard",
+            "conditions": [{"type": "outdoor_temp", "operator": ">=", "value": 10}],
+            "action_type": "sinope_mode",
+            "sinope_location_id": "all",
+            "action": "away",
+        })
+
+
+@pytest.mark.asyncio
+async def test_sinope_maison_outdoor_temp_hysteresis_excludes_chalet(isolated_data):
+    """Verify:
+    - Outdoor temp at Maison >= 10 °C -> Sinopé Maison switches to 'away'
+    - Hysteresis band [5.0 °C, 10.0 °C): neither rule fires, mode stays unchanged
+    - Outdoor temp at Maison < 5 °C -> Sinopé Maison switches to 'home'
+    - Chalet is strictly excluded; Chalet outdoor temp never triggers Maison rules
+    - Missing outdoor temp (cold boot) does NOT reset edge state or re-fire
+    """
+    import automation
+
+    sinope_calls: list[tuple[str, str]] = []
+    recorded: list[dict] = []
+
+    async def fake_sinope_setter(rule: dict):
+        sinope_calls.append((rule["sinope_location_id"], rule["action"]))
+        return {"ok": True}
+
+    eng = automation.AutomationEngine(
+        firing_recorder=lambda **kw: recorded.append(kw),
+        sinope_mode_setter=fake_sinope_setter,
+    )
+
+    eng.upsert({
+        "id": "sinope_maison_away_10c",
+        "name": "Douceur extérieure (≥ 10 °C) — Sinopé Maison en mode Absent",
+        "conditions": [{"type": "outdoor_temp", "operator": ">=", "value": 10.0, "location_id": "maison"}],
+        "action_type": "sinope_mode",
+        "sinope_location_id": "maison",
+        "sinope_location_name": "Maison",
+        "action": "away",
+    })
+    eng.upsert({
+        "id": "sinope_maison_home_5c",
+        "name": "Froid extérieur (< 5 °C) — Sinopé Maison en mode Présent",
+        "conditions": [{"type": "outdoor_temp", "operator": "<", "value": 5.0, "location_id": "maison"}],
+        "action_type": "sinope_mode",
+        "sinope_location_id": "maison",
+        "sinope_location_name": "Maison",
+        "action": "home",
+    })
+
+    # 1. Chalet has 15 °C, Maison has no reading yet -> nothing fires
+    await eng.evaluate({}, outdoor_temps={"chalet": 15.0})
+    assert sinope_calls == []
+
+    # 2. Maison is at 10.0 °C (threshold >= 10 °C) -> Sinopé Maison goes 'away'
+    await eng.evaluate({}, outdoor_temps={"maison": 10.0, "chalet": -10.0})
+    assert sinope_calls == [("maison", "away")]
+    assert recorded[-1]["kasa_host"] == "sinope_mode:maison:away"
+
+    # 3. Cold boot / transient missing outdoor_temps -> must NOT reset last_state or re-fire at 11 °C
+    await eng.evaluate({}, outdoor_temps={})
+    await eng.evaluate({}, outdoor_temps={"maison": 11.5})
+    assert sinope_calls == [("maison", "away")]
+
+    # 4. Temperature cools into the 5 °C..10 °C hysteresis band (e.g. 8.0 °C, then exactly 5.0 °C) -> stays 'away', no fire
+    await eng.evaluate({}, outdoor_temps={"maison": 8.0})
+    await eng.evaluate({}, outdoor_temps={"maison": 5.0})
+    assert sinope_calls == [("maison", "away")]
+
+    # 5. Temperature drops strictly below 5 °C (4.9 °C) -> Sinopé Maison switches to 'home'
+    await eng.evaluate({}, outdoor_temps={"maison": 4.9})
+    assert sinope_calls == [("maison", "away"), ("maison", "home")]
+    assert recorded[-1]["kasa_host"] == "sinope_mode:maison:home"
+
+    # 6. Temperature warms back into the hysteresis band (5.0 °C, 7.5 °C, 9.9 °C) -> stays 'home', no fire
+    await eng.evaluate({}, outdoor_temps={"maison": 5.0})
+    await eng.evaluate({}, outdoor_temps={"maison": 7.5})
+    await eng.evaluate({}, outdoor_temps={"maison": 9.9})
+    assert sinope_calls == [("maison", "away"), ("maison", "home")]
+
+    # 7. Temperature reaches 10.0 °C again -> Sinopé Maison switches back to 'away'
+    await eng.evaluate({}, outdoor_temps={"maison": 10.0})
+    assert sinope_calls == [("maison", "away"), ("maison", "home"), ("maison", "away")]
+
+
+
+
+
+

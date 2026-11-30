@@ -1,20 +1,14 @@
 /**
- * Jackery Monitor service worker.
+ * Vigie service worker.
  *
  * Goal: make the app installable as a PWA and keep the UI shell loading
- * fast even when the NAS is briefly unreachable. We cache the static
- * shell (HTML + CSS + JS + icon) on install, and use a network-first
- * strategy for everything else (live API calls always go to the bridge).
+ * fast even when the server is briefly unreachable. We cache the static
+ * shell (HTML + JS + icon + manifest) on install, and use a network-first
+ * strategy for everything else (live API calls always go to the server).
  */
 
-// Bump this whenever the static-shell semantics change (or whenever a
-// stuck cache is suspected). The activate handler drops every cache that
-// isn't the current name, so installed clients get fresh files on the
-// next navigation. Don't include CSS in the shell — the browser's
-// standard cache + FastAPI's Last-Modified header handle revalidation
-// fine, and a stale CSS in the SW cache once cost us a "phantom Confirm
-// password field on the login page" debugging spiral.
-const CACHE = 'jackery-shell-v10';
+// Bump this whenever the static-shell semantics change.
+const CACHE = 'vigie-shell-v20';
 const SHELL = [
   '/',
   '/static/app.js',
@@ -23,7 +17,17 @@ const SHELL = [
 ];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)));
+  event.waitUntil(
+    caches.open(CACHE).then((c) =>
+      Promise.all(
+        SHELL.map((url) =>
+          fetch(url, { cache: 'no-store' }).then((resp) => {
+            if (resp && resp.ok) return c.put(url, resp);
+          })
+        )
+      )
+    )
+  );
   self.skipWaiting();
 });
 
@@ -57,6 +61,12 @@ self.addEventListener('fetch', (event) => {
         }
         return resp;
       })
-      .catch(() => caches.match(req).then((c) => c || caches.match('/')))
+      .catch(() =>
+        caches.match(req).then((c) => {
+          if (c) return c;
+          if (req.mode === 'navigate') return caches.match('/');
+          return Response.error();
+        })
+      )
   );
 });

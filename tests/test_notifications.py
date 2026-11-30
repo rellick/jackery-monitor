@@ -134,7 +134,7 @@ async def test_send_test_email_success():
     with patch("notifications.send_email", return_value=None) as mock_send:
         ok, msg = await notifications.send_test_email()
         assert ok is True
-        assert "successfully" in msg
+        assert "succès" in msg
         mock_send.assert_called_once()
 
 
@@ -150,7 +150,7 @@ async def test_send_test_email_auth_failure():
     with patch("notifications.send_email", side_effect=smtplib.SMTPAuthenticationError(535, b"Invalid credentials")):
         ok, msg = await notifications.send_test_email()
         assert ok is False
-        assert "Authentication failed" in msg
+        assert "authentification" in msg.lower()
 
 
 @pytest.mark.asyncio

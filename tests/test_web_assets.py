@@ -77,3 +77,48 @@ def test_app_js_basic_sanity():
     assert "async function boot()" in app_js
     assert "function connectWs()" in app_js
     assert "applyStatus(" in app_js
+
+
+def test_protection_tab_assets():
+    """Verify primary Protection tab is configured in HTML and JS."""
+    index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+
+    # index.html
+    assert 'data-primary="protection"' in index_html, "Missing primary protection tab button in index.html"
+    assert 'id="tab-protection"' in index_html, "Missing tab-protection section in index.html"
+    assert 'id="tab-protection-badge"' in index_html, "Missing protection badge in index.html"
+    assert 'id="protection-devices-container"' in index_html, "Missing protection devices container in index.html"
+
+    # app.js
+    assert "'protection'" in app_js, "Missing protection in VALID_TABS in app.js"
+    assert "function renderProtectionTab(" in app_js, "Missing renderProtectionTab in app.js"
+    assert "function updateProtectionBadge(" in app_js, "Missing updateProtectionBadge in app.js"
+    assert "function toggleProtectionValve(" in app_js, "Missing toggleProtectionValve in app.js"
+
+
+def test_simplified_navigation_and_hq_defaults():
+    """Verify simplified Vigie navigation, Jackery context bar, and Hydro-Québec defaults."""
+    import cost
+
+    index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+
+    # Jackery battery context bar & non-blocking Jackery settings card
+    assert 'id="jackery-context-bar"' in index_html
+    assert 'id="settings-card-jackery"' in index_html
+    assert 'data-settings-group="logs"' in index_html
+    assert 'data-active-group="schedules"' in index_html
+    assert 'id="umb-copy"' not in index_html
+
+    # NILM Kasa bug fix & state translators
+    assert "_lastKasaDevices" not in app_js
+    assert "function translateThinqState(" in app_js
+    assert "function translateDaikinMode(" in app_js
+    assert "function toggleHomeMideaPower(" in app_js
+
+    # Hydro-Québec CAD default & US presets hidden in UI
+    assert cost.DEFAULT_PLAN["currency"] == "CAD"
+    presets = {p["id"]: p for p in cost.list_presets()}
+    assert not presets["hq-tarif-d"].get("hidden_ui")
+    assert presets["pge-ev2a"].get("hidden_ui") is True

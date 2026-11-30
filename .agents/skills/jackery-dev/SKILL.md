@@ -56,7 +56,7 @@ This skill documents the development environment, local architecture, and deploy
 
 4. **`locations.py`**:
    - Multi-home site management stored in `/data/locations.json`.
-   - Maps physical sites (Maison, Chalet) to utility tariff plans (e.g. `hq-tarif-d-tdt`, `hq-tarif-flex-d`), assigns Jackerys, and links Sinopé devices.
+   - Maps physical sites (Maison, Chalet) to utility tariff plans (e.g. `hq-tarif-flex-d`), assigns Jackerys, and links Sinopé devices.
 
 5. **`hilo_client.py` & `hilo_creds.py`**:
    - Interfaces with Hydro-Québec's Hilo platform to poll smart meter power draw and Défi Hilo events.
@@ -93,7 +93,7 @@ This skill documents the development environment, local architecture, and deploy
 - **Active Working Branch**: `local`
 - **Upstream Repository (`upstream`)**: `https://github.com/YanivErel-code/jackery-monitor.git`
 - **Credentials**: Managed via `git config --global credential.helper store` (GitHub Personal Access Token).
-- **Change Uploads**: All changes should be uploaded to Gerrit (and pushed to the remote repository).
+- **Mandatory Auto-Push Rule**: Always stage, commit, and push the latest completed changes to GitHub (`git push origin local`) automatically once verified — never leave completed work uncommitted in the working tree.
 
 ### Typical Git Commands
 ```bash

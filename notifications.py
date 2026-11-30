@@ -40,7 +40,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "username": "",
     "password": "",
     "recipient": "",
-    "sender_name": "Jackery Monitor",
+    "sender_name": "Vigie",
     "alert_on_low_battery": True,
     "alert_on_cloud_stall": True,
     "alert_on_water_leak": True,
@@ -128,7 +128,7 @@ def save_config(new_cfg: dict[str, Any]) -> bool:
     merged["use_tls"] = bool(merged.get("use_tls", True))
     merged["username"] = str(merged.get("username") or "").strip()
     merged["recipient"] = str(merged.get("recipient") or "").strip()
-    merged["sender_name"] = str(merged.get("sender_name") or "Jackery Monitor").strip()
+    merged["sender_name"] = str(merged.get("sender_name") or "Vigie").strip()
     merged["alert_on_low_battery"] = bool(merged.get("alert_on_low_battery", True))
     merged["alert_on_cloud_stall"] = bool(merged.get("alert_on_cloud_stall", True))
     merged["alert_on_water_leak"] = bool(merged.get("alert_on_water_leak", True))
@@ -181,12 +181,12 @@ def _build_html_email(
         badge_bg = "#dc2626"
         badge_text = "#ffffff"
         header_border = "#ef4444"
-        badge_label = "CRITICAL ALERT"
+        badge_label = "ALERTE CRITIQUE"
     elif level_lower in ("warning", "warn"):
         badge_bg = "#d97706"
         badge_text = "#ffffff"
         header_border = "#f59e0b"
-        badge_label = "WARNING"
+        badge_label = "AVERTISSEMENT"
     else:
         badge_bg = "#2563eb"
         badge_text = "#ffffff"
@@ -230,7 +230,7 @@ def _build_html_email(
             <td>
               <span style="display: inline-block; padding: 4px 10px; border-radius: 12px; background-color: {badge_bg}; color: {badge_text}; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; text-transform: uppercase;">{badge_label}</span>
               <h2 style="margin: 12px 0 6px 0; font-size: 20px; color: #0f172a; font-weight: 700;">{title}</h2>
-              <span style="font-size: 12px; color: #64748b;">Triggered at: {now_str}</span>
+              <span style="font-size: 12px; color: #64748b;">Déclenchée le : {now_str}</span>
             </td>
           </tr>
         </table>
@@ -244,7 +244,7 @@ def _build_html_email(
         </div>
 
         <div style="margin-top: 28px; padding-top: 16px; border-top: 1px solid #e2e8f0; text-align: center; color: #94a3b8; font-size: 12px;">
-          Jackery Monitor • Real-Time Energy &amp; Home Automation Alerts
+          Vigie • Alertes domotiques et énergétiques en temps réel
         </div>
       </td>
     </tr>
@@ -269,17 +269,17 @@ def send_email_sync(
     use_tls = bool(cfg.get("use_tls", True))
     username = str(cfg.get("username") or "").strip()
     password = str(cfg.get("password") or "")
-    sender_name = str(cfg.get("sender_name") or "Jackery Monitor").strip()
+    sender_name = str(cfg.get("sender_name") or "Vigie").strip()
 
     if not username or not password:
-        raise ValueError("SMTP username or password missing")
+        raise ValueError("Identifiant ou mot de passe SMTP manquant")
     if not recipient:
-        raise ValueError("No recipient email specified")
+        raise ValueError("Aucune adresse courriel de destinataire spécifiée")
 
     # Split multiple comma or semicolon separated recipients
     recipients = [r.strip() for r in recipient.replace(";", ",").split(",") if r.strip()]
     if not recipients:
-        raise ValueError("Invalid recipient list")
+        raise ValueError("Liste de destinataires invalide")
 
     from_header = f"{sender_name} <{username}>" if sender_name else username
 
@@ -350,46 +350,46 @@ async def send_test_email(
 
     recipient = (test_recipient or cfg.get("recipient") or cfg.get("username") or "").strip()
     if not recipient:
-        return False, "Recipient email is required to send a test message."
+        return False, "Veuillez indiquer une adresse courriel de destinataire pour envoyer un test."
 
-    subject = "[Jackery Monitor] Test Notification"
+    subject = "[Vigie] Courriel de test"
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     text_body = (
-        f"This is a test notification from Jackery Monitor.\n\n"
-        f"SMTP Host: {cfg.get('smtp_host')}:{cfg.get('smtp_port')}\n"
-        f"Sender: {cfg.get('username')}\n"
-        f"Timestamp: {now_str}\n\n"
-        f"Your notification settings are working properly!"
+        f"Ceci est une notification de test envoyée par Vigie.\n\n"
+        f"Serveur SMTP : {cfg.get('smtp_host')}:{cfg.get('smtp_port')}\n"
+        f"Expéditeur : {cfg.get('username')}\n"
+        f"Horodatage : {now_str}\n\n"
+        f"Vos paramètres de notification fonctionnent correctement !"
     )
 
     details = {
-        "Status": "Verified ✅",
-        "SMTP Server": f"{cfg.get('smtp_host')}:{cfg.get('smtp_port')}",
-        "Sender Account": str(cfg.get("username")),
-        "Test Recipient": recipient,
-        "Timestamp": now_str,
+        "État": "Vérifié ✅",
+        "Serveur SMTP": f"{cfg.get('smtp_host')}:{cfg.get('smtp_port')}",
+        "Compte expéditeur": str(cfg.get("username")),
+        "Destinataire du test": recipient,
+        "Horodatage": now_str,
     }
     html_body = _build_html_email(
-        title="Test Notification Successful",
+        title="Notification de test réussie",
         level="info",
         details=details,
-        message="Your Jackery Monitor email alerts are successfully configured and working!",
+        message="Vos alertes par courriel Vigie sont bien configurées et opérationnelles !",
     )
 
     try:
         await send_email(cfg, recipient, subject, text_body, html_body)
         log.info("Successfully sent test email to %s", recipient)
-        return True, f"Test email sent successfully to {recipient}!"
+        return True, f"Courriel de test envoyé avec succès à {recipient} !"
     except smtplib.SMTPAuthenticationError as e:
         err_msg = str(e.smtp_error.decode(errors="replace") if hasattr(e, "smtp_error") and isinstance(e.smtp_error, bytes) else e)
         log.warning("SMTP Authentication failed during test: %s", err_msg)
-        return False, f"Authentication failed: Check your email and Google App Password ({err_msg})"
+        return False, f"Échec d'authentification SMTP : vérifiez votre courriel et votre mot de passe d'application Google ({err_msg})"
     except smtplib.SMTPConnectError as e:
         log.warning("SMTP Connection error during test: %s", e)
-        return False, f"Could not connect to {cfg.get('smtp_host')}:{cfg.get('smtp_port')} ({e})"
+        return False, f"Impossible de se connecter à {cfg.get('smtp_host')}:{cfg.get('smtp_port')} ({e})"
     except Exception as e:
         log.warning("Failed to send test email: %s", e)
-        return False, f"Failed to send email: {e}"
+        return False, f"Échec de l'envoi du courriel : {e}"
 
 
 async def dispatch_alert(
@@ -431,14 +431,14 @@ async def dispatch_alert(
         )
         return False
 
-    subject = f"[Jackery Monitor] {title}"
+    subject = f"[Vigie] {title}"
     text_lines = [f"=== {title} ===", ""]
     if message:
         text_lines.extend([message, ""])
     for k, v in details.items():
         if v is not None and v != "":
-            text_lines.append(f"{k}: {v}")
-    text_lines.extend(["", f"Timestamp: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}"])
+            text_lines.append(f"{k} : {v}")
+    text_lines.extend(["", f"Horodatage : {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}"])
     text_body = "\n".join(text_lines)
 
     html_body = _build_html_email(

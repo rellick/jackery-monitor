@@ -50,6 +50,7 @@ import forecaster
 import inverter_watchdog
 import daikin_client
 import daikin_creds
+import daikin_rules
 import hilo_client
 import hilo_creds
 import kasa_client
@@ -70,7 +71,12 @@ import thinq_client
 import thinq_creds
 import tesla_client
 import tesla_creds
+import airthings_client
+import airthings_creds
 import weather_client
+import wemo_client
+import myq_client
+import myq_creds
 from automation import AutomationEngine, AutomationError
 from device_client import (
     DeviceClient,
@@ -81,6 +87,8 @@ from device_client import (
 )
 from energy_db import EnergyDB, _start_of_day
 from kasa_devices import KasaRegistry
+from myq_devices import MyQRegistry
+from wemo_devices import WemoRegistry
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -214,13 +222,316 @@ class AppState:
         # a real persisted log to work from.
         async def _set_automation_device_setting(setting: str, value: Any, *, device_sn: str | None = None):
             setter = getattr(state.client, "set_setting", None)
-            if setter:
-                return await setter(setting, value, device_sn=device_sn)
-            raise RuntimeError("Backend does not support device settings")
+            if not setter:
+                raise RuntimeError("Backend does not support device settings")
+            if device_sn and str(device_sn).strip().lower() == "all":
+                target_sns: set[str] = set()
+                cloud = state.last_cloud_meta or {}
+                if isinstance(cloud, dict):
+                    for d in cloud.get("devices") or []:
+                        sn = str(d.get("device_sn") or "").strip()
+                        if sn:
+                            target_sns.add(sn)
+                    for sn in (cloud.get("devices_telemetry") or {}).keys():
+                        if sn:
+                            target_sns.add(str(sn).strip())
+                if state.device and state.device.device_sn:
+                    target_sns.add(str(state.device.device_sn).strip())
+                if not target_sns:
+                    non_jackery_prefixes = (
+                        "sinope_", "daikin_", "hilo_", "thinq_", "midea_",
+                        "tesla_", "airthings_", "kasa_", "wemo_", "myq_",
+                    )
+                    for d in state.energy.list_devices():
+                        sn = str(d.get("device_sn") or "").strip()
+                        brand = str(d.get("brand") or "").strip().lower()
+                        if sn and not sn.startswith(non_jackery_prefixes) and brand in ("", "jackery"):
+                            target_sns.add(sn)
+                if not target_sns:
+                    return await setter(setting, value, device_sn=None)
+                results = []
+                last_err: Exception | None = None
+                for sn in sorted(target_sns):
+                    try:
+                        res = await setter(setting, value, device_sn=sn)
+                        results.append({"device_sn": sn, "result": res})
+                    except Exception as e:
+                        log.warning("automation set_setting(%s=%s) failed on %s: %s", setting, value, sn, e)
+                        last_err = e
+                if not results and last_err is not None:
+                    raise last_err
+                return results
+            return await setter(setting, value, device_sn=device_sn)
+
+        async def _set_automation_daikin_fan(rule: dict):
+            if not getattr(state, "daikin", None):
+                raise RuntimeError("Daikin client not initialized")
+            target_id = str(rule.get("daikin_device_id") or "all").strip()
+            cached = state.daikin.get_cached_devices()
+            if not cached and daikin_creds.has_credentials():
+                cached = await state.daikin.poll_all_devices()
+            if target_id and target_id.lower() != "all":
+                clean_target = target_id.removeprefix("daikin_")
+                targets = [d for d in cached if str(d.get("id")) == clean_target or str(d.get("device_sn")) == target_id]
+                if not targets:
+                    targets = [{"id": clean_target}]
+            else:
+                targets = cached
+            if not targets:
+                raise RuntimeError("No Daikin thermostats available")
+
+            fan_mode = str(rule.get("daikin_fan_mode") or rule.get("action") or "schedule").strip().lower()
+            dur_min = int(rule.get("daikin_duration_min") if rule.get("daikin_duration_min") is not None else 45)
+            speed = int(rule.get("daikin_fan_speed") if rule.get("daikin_fan_speed") is not None else 1)
+
+            results = []
+            for d in targets:
+                did = str(d.get("id") or "").removeprefix("daikin_")
+                if not did:
+                    continue
+                if fan_mode == "air_clean":
+                    res = await state.daikin.start_air_clean(device_id=did)
+                elif fan_mode == "air_clean_stop":
+                    res = await state.daikin.stop_air_clean(device_id=did, revert_fan=True)
+                elif fan_mode in ("off", "auto") or dur_min <= 0:
+                    state.daikin.cancel_air_clean(did)
+                    res = await state.daikin.set_fan(device_id=did, fan_circulate=0, fan_circulate_speed=speed)
+                elif fan_mode == "always_on" or dur_min >= 60:
+                    state.daikin.cancel_air_clean(did)
+                    res = await state.daikin.set_fan(
+                        device_id=did, fan_circulate=1, fan_circulate_speed=speed, fan_circulate_duration_min=60
+                    )
+                else:
+                    state.daikin.cancel_air_clean(did)
+                    res = await state.daikin.set_fan(
+                        device_id=did,
+                        fan_circulate=2,
+                        fan_circulate_speed=speed,
+                        fan_circulate_duration_min=dur_min,
+                        fan_circulate_start="00:00",
+                        fan_circulate_stop="23:45",
+                    )
+                results.append(res)
+            await broadcast_status("telemetry")
+            return results
+
+        async def _set_automation_daikin_temp(rule: dict):
+            if not getattr(state, "daikin", None):
+                raise RuntimeError("Daikin client not initialized")
+            target_id = str(rule.get("daikin_device_id") or "all").strip()
+            cached = state.daikin.get_cached_devices()
+            if not cached and daikin_creds.has_credentials():
+                cached = await state.daikin.poll_all_devices()
+            if target_id and target_id.lower() != "all":
+                clean_target = target_id.removeprefix("daikin_")
+                targets = [d for d in cached if str(d.get("id")) == clean_target or str(d.get("device_sn")) == target_id]
+                if not targets:
+                    targets = [{"id": clean_target}]
+            else:
+                targets = cached
+            if not targets:
+                raise RuntimeError("No Daikin thermostats available")
+
+            baseline_file = os.environ.get("JACKERY_DAIKIN_PEAK_BASELINE_FILE", "/data/daikin-peak-baseline.json")
+            baselines: dict[str, dict[str, Any]] = {}
+            if os.path.exists(baseline_file):
+                try:
+                    with open(baseline_file, "r", encoding="utf-8") as bf:
+                        loaded = json.load(bf)
+                        if isinstance(loaded, dict):
+                            baselines = loaded
+                except Exception as e:
+                    log.debug("Failed reading Daikin peak baseline file: %s", e)
+
+            def _save_baselines() -> None:
+                try:
+                    os.makedirs(os.path.dirname(baseline_file) or ".", exist_ok=True)
+                    with open(baseline_file, "w", encoding="utf-8") as bf:
+                        json.dump(baselines, bf, indent=2)
+                except Exception as e:
+                    log.warning("Failed saving Daikin peak baseline file: %s", e)
+
+            temp_mode = str(rule.get("daikin_temp_mode") or "offset").strip().lower()
+            now_ts = time.time()
+            results = []
+
+            for d in targets:
+                did = str(d.get("id") or "").removeprefix("daikin_")
+                if not did:
+                    continue
+                cur_mode = int(d.get("mode") if d.get("mode") is not None else 1)
+                if cur_mode == 0:
+                    cur_mode = 1
+                cur_heat = float(d.get("heat_setpoint_c") if d.get("heat_setpoint_c") is not None else 21.0)
+                cur_cool = float(d.get("cool_setpoint_c") if d.get("cool_setpoint_c") is not None else 24.0)
+
+                if temp_mode == "offset":
+                    delta = float(rule.get("daikin_temp_delta") or 0.0)
+                    existing_base = baselines.get(did)
+                    if not isinstance(existing_base, dict) or (now_ts - float(existing_base.get("saved_at") or 0)) > 18 * 3600:
+                        is_away = bool(
+                            d.get("geofencing_away")
+                            or (d.get("state_details") or {}).get("geofencing_away")
+                        )
+                        existing_base = {
+                            "mode": cur_mode,
+                            "heat_setpoint_c": cur_heat,
+                            "cool_setpoint_c": cur_cool,
+                            "schedule_enabled": bool(d.get("schedule_enabled", False)),
+                            "is_away": is_away,
+                            "saved_at": now_ts,
+                        }
+                        baselines[did] = existing_base
+                        _save_baselines()
+                    base_heat = float(existing_base.get("heat_setpoint_c", cur_heat))
+                    base_cool = float(existing_base.get("cool_setpoint_c", cur_cool))
+                    target_heat = round((base_heat + delta) * 2.0) / 2.0
+                    res = await state.daikin.set_msp(
+                        device_id=did,
+                        mode=cur_mode,
+                        heat_setpoint=target_heat,
+                        cool_setpoint=base_cool,
+                    )
+                    results.append(res)
+                elif temp_mode == "restore":
+                    existing_base = baselines.pop(did, None)
+                    _save_baselines()
+                    was_away = bool(existing_base.get("is_away")) if isinstance(existing_base, dict) else False
+                    if was_away:
+                        # Scénario 1: En mode absent au début de la pointe -> reprendre en mode absent
+                        log.info("Daikin %s restore: resuming Away mode (was in Away mode before peak)", did)
+                        res = await state.daikin.set_away(did, True)
+                    else:
+                        # Scénario 2: Autre réglage au début de la pointe -> reprendre avec l'horaire programmé
+                        log.info("Daikin %s restore: resuming programmed schedule (standard resumption)", did)
+                        res = await state.daikin.set_schedule(did, True)
+                    results.append(res)
+                else:
+                    # absolute setpoint
+                    baselines.pop(did, None)
+                    _save_baselines()
+                    target_sp = round(float(rule.get("daikin_temp_setpoint") or 20.0) * 2.0) / 2.0
+                    res = await state.daikin.set_msp(
+                        device_id=did,
+                        mode=cur_mode,
+                        heat_setpoint=target_sp,
+                        cool_setpoint=max(target_sp + 2.0, cur_cool),
+                    )
+                    results.append(res)
+
+            await broadcast_status("telemetry")
+            return results
+
+        async def _set_automation_midea(rule: dict):
+            if not getattr(state, "midea", None):
+                raise RuntimeError("Midea client not initialized")
+            target_id = str(rule.get("midea_device_id") or "all").strip()
+            cached = state.midea.get_cached_devices()
+            if not cached and midea_creds.has_credentials():
+                cached = await state.midea.poll_all_locations()
+            if target_id and target_id.lower() != "all":
+                clean_target = target_id.removeprefix("midea_")
+                targets = [
+                    d for d in cached
+                    if str(d.get("device_id") or d.get("id")) == clean_target
+                    or str(d.get("device_sn")) == target_id
+                ]
+                if not targets:
+                    targets = [{"device_id": clean_target, "device_sn": f"midea_{clean_target}"}]
+            else:
+                targets = cached
+            if not targets:
+                raise RuntimeError("No Danby / Midea dehumidifiers available")
+
+            baseline_file = os.environ.get("JACKERY_MIDEA_PEAK_BASELINE_FILE", "/data/midea-peak-baseline.json")
+            baselines: dict[str, dict[str, Any]] = {}
+            if os.path.exists(baseline_file):
+                try:
+                    with open(baseline_file, "r", encoding="utf-8") as bf:
+                        loaded = json.load(bf)
+                        if isinstance(loaded, dict):
+                            baselines = loaded
+                except Exception as e:
+                    log.debug("Failed reading Midea peak baseline file: %s", e)
+
+            def _save_baselines() -> None:
+                try:
+                    os.makedirs(os.path.dirname(baseline_file) or ".", exist_ok=True)
+                    with open(baseline_file, "w", encoding="utf-8") as bf:
+                        json.dump(baselines, bf, indent=2)
+                except Exception as e:
+                    log.warning("Failed saving Midea peak baseline file: %s", e)
+
+            act = str(rule.get("action") or "off").strip().lower()
+            now_ts = time.time()
+            results = []
+
+            for d in targets:
+                did = str(d.get("device_id") or d.get("id") or "").removeprefix("midea_")
+                if not did:
+                    continue
+                if act == "off":
+                    existing_base = baselines.get(did)
+                    if not isinstance(existing_base, dict) or (now_ts - float(existing_base.get("saved_at") or 0)) > 18 * 3600:
+                        baselines[did] = {
+                            "power": bool(d.get("power", True)),
+                            "saved_at": now_ts,
+                        }
+                        _save_baselines()
+                    res = await state.midea.set_power(did, False)
+                elif act == "restore":
+                    existing_base = baselines.pop(did, None)
+                    _save_baselines()
+                    was_on = bool(existing_base.get("power", True)) if isinstance(existing_base, dict) else True
+                    if was_on:
+                        res = await state.midea.set_power(did, True)
+                    else:
+                        res = {"device_id": did, "power": False, "restored_skip": True}
+                else:
+                    baselines.pop(did, None)
+                    _save_baselines()
+                    res = await state.midea.set_power(did, True)
+
+                if isinstance(res, dict) and "operational_status" in res:
+                    try:
+                        state.energy.record_dehumidifier(
+                            device_sn=res.get("device_sn") or f"midea_{did}",
+                            ts=now_ts,
+                            current_humidity=float(res.get("current_humidity", 0) or 0),
+                            target_humidity=float(res.get("target_humidity", 50) or 50),
+                            operational_status=str(res.get("operational_status", "off")),
+                            temp_c=float(res.get("current_temperature")) if res.get("current_temperature") else None,
+                            fan_speed=int(res.get("fan_speed", 40) or 40),
+                        )
+                    except Exception as rec_e:
+                        log.debug("Failed recording Midea sample after automation: %s", rec_e)
+                results.append(res)
+
+            await broadcast_status("telemetry")
+            return results
+
+        async def _set_automation_sinope_mode(rule: dict):
+            loc_id = str(rule.get("sinope_location_id") or "maison").strip().lower()
+            if not loc_id or loc_id in ("all", "any"):
+                raise RuntimeError("sinope_location_id must target a specific location (e.g. 'maison')")
+            mode = str(rule.get("action") or "away").strip().lower()
+            if mode not in ("home", "away"):
+                mode = "home" if mode in ("on", "present", "présent") else "away"
+            res = await _apply_location_occupancy_mode(
+                loc_id,
+                mode,
+                system="sinope",
+                strict_cloud=True,
+            )
+            return res
 
         self.automation: AutomationEngine = AutomationEngine(
             firing_recorder=self.energy.record_automation_fire,
             device_setting_setter=_set_automation_device_setting,
+            daikin_fan_setter=_set_automation_daikin_fan,
+            daikin_temp_setter=_set_automation_daikin_temp,
+            midea_setter=_set_automation_midea,
+            sinope_mode_setter=_set_automation_sinope_mode,
         )
         # Dead-man rescue watchdog state, keyed by device SN. Tracks the
         # last FRESH main-unit SOC so the poll loop can fire the rescue
@@ -232,6 +543,13 @@ class AppState:
         # tested. Rule editor picks from this list instead of asking for an
         # IP each time.
         self.kasa: KasaRegistry = KasaRegistry()
+        # Saved Belkin WeMo plug registry (local UPnP/SOAP, zero cloud).
+        self.wemo: WemoRegistry = WemoRegistry()
+        self.wemo_poller_task: asyncio.Task | None = None
+        # Saved myQ garage door registry (IMAP alert watcher + outbound IFTTT close).
+        self.myq: MyQRegistry = MyQRegistry()
+        self.myq_poller_task: asyncio.Task | None = None
+        self.myq_fast_poll_until: float = 0.0
         # Sinopé / Neviweb Wi-Fi device client
         self.sinope: sinope_client.SinopeClient = sinope_client.SinopeClient()
         self.sinope_poller_task: asyncio.Task | None = None
@@ -251,6 +569,9 @@ class AppState:
         # Tesla EV & Wall Connector client
         self.tesla: tesla_client.TeslaClient = tesla_client.TeslaClient()
         self.tesla_poller_task: asyncio.Task | None = None
+        # Airthings Radon & Indoor Air Quality client
+        self.airthings: airthings_client.AirthingsClient = airthings_client.AirthingsClient()
+        self.airthings_poller_task: asyncio.Task | None = None
         # ---------- in-process caches ----------
         # All four caches below are read/written exclusively from the
         # FastAPI/asyncio event loop on a single Python process. There's
@@ -410,21 +731,17 @@ async def poll_loop() -> None:
                         state.cloud_stalled_alerted = True
                         if persistent_contention:
                             msg = (
-                                f"Cloud session contested {contested_count}× "
-                                "in a row. Another client is taking the "
-                                "session — likely the Jackery phone app. "
-                                "Sign out of the app to restore live "
-                                "telemetry."
+                                f"Session cloud Jackery disputée {contested_count}× "
+                                "de suite (probablement l'application mobile sur votre téléphone). "
+                                "Fermez la session sur le téléphone pour rétablir la télémétrie en direct."
                             )
                             log.error("persistent contention alert: "
                                        "consecutive=%d", contested_count)
                         else:
                             msg = (
-                                f"Cloud telemetry stalled "
-                                f"({int((cloud_age or 0) // 60)}m old, "
-                                f"state={cloud_state}). Bridge watchdog "
-                                "will auto-restart at 10m; you may also "
-                                "hit /api/resume_polling."
+                                f"Télémétrie cloud Jackery figée "
+                                f"(dernière donnée il y a {int((cloud_age or 0) // 60)} min, "
+                                f"état={cloud_state}). Le pont se relancera automatiquement à 10 min."
                             )
                             log.warning(
                                 "cloud-stall alert: age=%.0fs state=%s",
@@ -437,11 +754,11 @@ async def poll_loop() -> None:
                         asyncio.create_task(notifications.dispatch_alert(
                             alert_key="cloud_stall",
                             alert_type="cloud_stall",
-                            title="⚠️ Jackery Cloud Bridge Stalled",
+                            title="⚠️ Pont infonuagique Jackery figé",
                             details={
-                                "Status": "Session Contested" if persistent_contention else "Bridge Stalled",
-                                "Cloud Age": f"{int((cloud_age or 0) // 60)} min" if cloud_age else "Unknown",
-                                "Bridge State": str(cloud_state or "unknown"),
+                                "État": "Session disputée" if persistent_contention else "Pont figé",
+                                "Âge des données": f"{int((cloud_age or 0) // 60)} min" if cloud_age else "Inconnu",
+                                "État du pont": str(cloud_state or "inconnu"),
                             },
                             message=msg,
                             level="warning",
@@ -607,20 +924,20 @@ async def poll_loop() -> None:
                     await broadcast({
                         "type": "alert",
                         "data": {"level": "warning",
-                                 "message": f"Battery low: {bp_system:.0f}%"},
+                                 "message": f"Batterie faible : {bp_system:.0f} %"},
                     })
                     dev_name = getattr(state.device, "model_name", None) or active_sn or "Jackery"
                     asyncio.create_task(notifications.dispatch_alert(
                         alert_key=f"low_battery_{active_sn or 'main'}",
                         alert_type="low_battery",
-                        title=f"🔋 Low Battery: {dev_name} ({bp_system:.0f}%)",
+                        title=f"🔋 Batterie faible : {dev_name} ({bp_system:.0f} %)",
                         details={
-                            "Device": str(dev_name),
-                            "Battery Level": f"{bp_system:.0f}%",
-                            "Low Threshold": f"{threshold:.0f}%",
-                            "Serial Number": str(active_sn or "N/A"),
+                            "Appareil": str(dev_name),
+                            "Niveau de batterie": f"{bp_system:.0f} %",
+                            "Seuil d'alerte": f"{threshold:.0f} %",
+                            "Numéro de série": str(active_sn or "N/D"),
                         },
-                        message=f"{dev_name} battery charge has dropped to {bp_system:.0f}%, which is at or below the configured low battery threshold of {threshold:.0f}%.",
+                        message=f"La charge de la batterie {dev_name} est descendue à {bp_system:.0f} % (seuil configuré : {threshold:.0f} %).",
                         level="critical",
                     ))
                 elif bp_system > threshold + 5:
@@ -674,7 +991,13 @@ async def poll_loop() -> None:
                 try:
                     tz_off = int(device_location.get_tz_offset() or 0)
                     fired = await state.automation.evaluate(
-                        soc_by_sn, active_sn=active_sn, tz_offset=tz_off, online_by_sn=online_by_sn
+                        soc_by_sn,
+                        active_sn=active_sn,
+                        tz_offset=tz_off,
+                        online_by_sn=online_by_sn,
+                        airthings_devices=state.airthings.get_cached_devices(),
+                        hilo_challenges=state.hilo.get_cached_challenges(),
+                        outdoor_temps=_build_outdoor_temps_map(),
                     )
 
                     for rule in fired:
@@ -698,6 +1021,8 @@ async def poll_loop() -> None:
                                 "setting": rule.get("setting"),
                                 "kasa_alias": rule.get("kasa_alias"),
                                 "kasa_host": rule.get("kasa_host"),
+                                "sinope_location_id": rule.get("sinope_location_id"),
+                                "sinope_location_name": rule.get("sinope_location_name"),
                                 "jackery_device_sn": rule.get("jackery_device_sn"),
                                 "jackery_device_name": rule.get("jackery_device_name"),
                                 "last_fired": rule.get("last_fired"),
@@ -1232,8 +1557,12 @@ def serialize_status(view_device_id: str | None = None) -> dict[str, Any]:
         "thinq_devices": state.thinq.get_cached_devices(),
         "midea_devices": state.midea.get_cached_devices(),
         "tesla_devices": state.tesla.get_cached_devices(),
+        "airthings_devices": state.airthings.get_cached_devices(),
         "kasa_devices": [_enrich_kasa_for_ui(d) for d in state.kasa.list_devices()] if getattr(state, "kasa", None) else [],
+        "wemo_devices": [_enrich_wemo_for_ui(d) for d in state.wemo.list_devices()] if getattr(state, "wemo", None) else [],
+        "myq_devices": [_enrich_myq_for_ui(d) for d in state.myq.list_devices()] if getattr(state, "myq", None) else [],
         "locations": locations.list_locations(),
+        "automation_rules": state.automation.list_rules() if getattr(state, "automation", None) else [],
     }
 
 
@@ -1287,6 +1616,89 @@ def _enrich_kasa_for_ui(d: dict) -> dict:
     }
 
 
+def _enrich_wemo_for_ui(d: dict) -> dict:
+    """Wire shape for WeMo smart plugs (status, online, power_w / estimated)."""
+    wemo_reg = getattr(state, "wemo", None)
+    online = wemo_reg.is_online(d) if wemo_reg else False
+    status = wemo_reg.status_of(d) if wemo_reg else "unknown"
+    sn = wemo_reg.get_device_sn(d) if wemo_reg else f"wemo_{d.get('host', '').replace('.', '_')}"
+    eff_w, is_est = wemo_reg.effective_power(d) if wemo_reg else (d.get("power_w"), False)
+    today_kwh = None
+    today_runtime_min = None
+    if getattr(state, "energy", None) and sn:
+        try:
+            t = state.energy.totals(sn)
+            today_wh = t.get("today", {}).get("output_wh", 0.0)
+            today_kwh = round(today_wh / 1000.0, 3)
+            if hasattr(state.energy, "active_runtime_min"):
+                today_runtime_min = state.energy.active_runtime_min(sn, hours=24)
+        except Exception:
+            pass
+    return {
+        **d,
+        "device_sn": sn,
+        "today_kwh": today_kwh,
+        "today_runtime_min": today_runtime_min,
+        "is_on": d.get("last_known_is_on"),
+        "power_w": eff_w,
+        "power_estimated": is_est,
+        "type": d.get("type") or "Plug",
+        "online": online,
+        "status": status,
+        "error": d.get("last_error"),
+        "last_seen_ts": d.get("last_seen_ts"),
+        "location_id": d.get("location_id") or "maison",
+    }
+
+
+def _enrich_myq_for_ui(d: dict) -> dict:
+    """Wire shape for myQ garage doors rendered in the Plugs & Switches tab."""
+    myq_reg = getattr(state, "myq", None)
+    online = myq_reg.is_online(d) if myq_reg else True
+    status = myq_reg.status_of(d) if myq_reg else "unknown"
+    sn = myq_reg.get_device_sn(d) if myq_reg else f"myq_{d.get('id', 'garage')}"
+    pwr_w = myq_reg.active_power_w(d) if myq_reg else 0.0
+    door_state = d.get("door_state") or "unknown"
+    is_open = door_state in ("open", "opening", "stopped")
+
+    creds_cfg = myq_creds.load_config()
+    has_ifttt_key = bool(str(creds_cfg.get("ifttt_webhook_key") or "").strip())
+    close_event = str(d.get("ifttt_close_event") or "").strip()
+    can_close = bool(has_ifttt_key and close_event)
+    imap_info = myq_creds.resolve_imap_credentials(creds_cfg)
+
+    today_open_min = None
+    if getattr(state, "energy", None) and sn:
+        try:
+            rows = state.energy.history(sn, hours=24, bucket_s=60)
+            if rows:
+                today_open_min = sum(
+                    1 for r in rows if (r.get("equipment_status") or 0) in (1, 2, 3)
+                )
+        except Exception:
+            pass
+
+    return {
+        **d,
+        "device_sn": sn,
+        "door_state": door_state,
+        "is_open": is_open,
+        "is_on": is_open,
+        "power_w": pwr_w if pwr_w > 0 else None,
+        "power_estimated": True,
+        "today_open_min": today_open_min,
+        "can_close": can_close,
+        "has_ifttt_key": has_ifttt_key,
+        "imap_ready": bool(imap_info.get("ready")),
+        "type": "GarageDoor",
+        "online": online,
+        "status": status,
+        "error": d.get("last_error"),
+        "last_seen_ts": d.get("last_seen_ts"),
+        "location_id": d.get("location_id") or "maison",
+    }
+
+
 def _enrich_sinope_devices(devs: list[dict]) -> list[dict]:
     if not devs or not getattr(state, "energy", None):
         return devs
@@ -1312,6 +1724,17 @@ def _enrich_daikin_fan_runtime(devs: list[dict]) -> list[dict]:
                 rt = state.energy.fan_runtime_summary(sn, hours=1)
                 d["fan_circulate_runtime_1h_min"] = rt["circulating_min"]
                 d["fan_total_runtime_1h_min"] = rt["total_fan_min"]
+            except Exception:
+                pass
+        did = str(d.get("id") or "")
+        if did:
+            try:
+                rcfg = daikin_rules.get_rules(did)
+                d["rules_enabled"] = bool(rcfg.get("rules_enabled"))
+                d["rules_count"] = len(rcfg.get("rules") or [])
+                d["active_rule_id"] = rcfg.get("active_rule_id")
+                d["active_rule_name"] = rcfg.get("active_rule_name")
+                d["last_rule_applied_summary"] = rcfg.get("last_applied_summary")
             except Exception:
                 pass
     return devs
@@ -1709,12 +2132,13 @@ def resolve_device_param(device_sn: str, key: str) -> dict[str, Any]:
             total = _total_capacity_wh(device_sn, mc)
             source = "catalog" if mc in forecaster.BATTERY_CAPACITY_WH else "default"
             n_packs = len(state.battery_packs_by_sn.get(device_sn, []))
+            pack_note = f"unité principale + {n_packs} bloc{'s' if n_packs > 1 else ''}" if n_packs else "unité principale seule"
             state.energy.set_device_param(
                 device_sn, key, float(total), source=source,
-                note=f"main + {n_packs} pack(s)" if n_packs else "main only",
+                note=pack_note,
             )
             return {"value": float(total), "source": source,
-                    "note": f"main + {n_packs} pack(s)" if n_packs else "main only",
+                    "note": pack_note,
                     "updated_at": int(time.time())}
         except Exception as e:
             log.debug("resolve %s/%s catalog failed: %s", device_sn, key, e)
@@ -1732,7 +2156,7 @@ def resolve_device_param(device_sn: str, key: str) -> dict[str, Any]:
                 if cfg_w > 0:
                     state.energy.set_device_param(
                         device_sn, key, cfg_w, source="user",
-                        note="from smart_charge config (Automation tab)",
+                        note="depuis la Recharge intelligente (Automatisation)",
                     )
                     return {"value": cfg_w, "source": "user",
                             "updated_at": int(time.time())}
@@ -1764,7 +2188,7 @@ def resolve_device_param(device_sn: str, key: str) -> dict[str, Any]:
             default_w = float(smart_charge.DEFAULT_CONFIG.get("max_charge_w") or 800)
             state.energy.set_device_param(
                 device_sn, key, default_w, source="default",
-                n_samples=n, note="fit found no qualifying samples",
+                n_samples=n, note="aucun échantillon de recharge admissible",
             )
             return {"value": default_w, "source": "default",
                     "n_samples": n, "updated_at": int(time.time())}
@@ -3104,6 +3528,351 @@ async def kasa_reconciler_loop():
             log.warning("kasa poller loop iteration failed: %s", e)
 
 
+# ---------- WeMo smart plug reconciler + energy telemetry ----------
+WEMO_POLLER_INTERVAL_S = 60
+WEMO_DISCOVER_EVERY_N = 5
+WEMO_RECONCILER_MAX_BACKOFF_S = 10 * 60
+
+
+def _wemo_device_sn(d: dict | str) -> str:
+    wemo_reg = getattr(state, "wemo", None)
+    if wemo_reg and hasattr(wemo_reg, "get_device_sn"):
+        return wemo_reg.get_device_sn(d)
+    if isinstance(d, dict):
+        mac = d.get("mac")
+        if mac:
+            return f"wemo_{mac.lower().replace(':', '')}"
+        host = d.get("host") or "unknown"
+        return f"wemo_{host.replace('.', '_')}"
+    return f"wemo_{str(d).replace('.', '_')}"
+
+
+def _record_wemo_energy(dev_or_dict: dict, info: dict) -> None:
+    """Record WeMo plug state and power sample in SQLite for NILM and history."""
+    if not getattr(state, "energy", None):
+        return
+    host = dev_or_dict.get("host") or info.get("host")
+    if not host:
+        return
+    mac = dev_or_dict.get("mac") or info.get("mac")
+    sn = _wemo_device_sn(dev_or_dict)
+    t_str = str(info.get("type") or dev_or_dict.get("type") or "").lower()
+    dev_type = "smart_switch" if "switch" in t_str else "smart_plug"
+    now = time.time()
+    alias = dev_or_dict.get("alias") or info.get("alias") or host
+    model = info.get("model") or dev_or_dict.get("model")
+    is_on = bool(
+        info.get("is_on")
+        if info.get("is_on") is not None
+        else dev_or_dict.get("last_known_is_on")
+    )
+    raw_pwr = info.get("power_w")
+    if raw_pwr is None:
+        est = dev_or_dict.get("estimated_watts")
+        if est is not None and float(est) > 0:
+            pwr = float(est) if is_on else 0.0
+        else:
+            pwr = 0.0
+    else:
+        pwr = float(raw_pwr)
+    loc_id = dev_or_dict.get("location_id") or "maison"
+
+    try:
+        state.energy.upsert_device(
+            device_sn=sn,
+            name=alias,
+            model_name=model,
+            brand="wemo",
+            device_type=dev_type,
+            location_id=loc_id,
+            metadata_json=json.dumps({
+                "host": host,
+                "port": info.get("port") or dev_or_dict.get("port"),
+                "mac": mac,
+                "serial": info.get("serial") or dev_or_dict.get("serial"),
+                "firmware": info.get("firmware") or dev_or_dict.get("firmware"),
+                "model": model,
+                "type": info.get("type") or dev_or_dict.get("type"),
+                "estimated_watts": dev_or_dict.get("estimated_watts"),
+            }),
+        )
+        state.energy.record_load(
+            device_sn=sn,
+            ts=now,
+            power_w=pwr,
+            equipment_status=1 if is_on else 0,
+            state_json=json.dumps({
+                "host": host,
+                "port": info.get("port") or dev_or_dict.get("port"),
+                "mac": mac,
+                "alias": alias,
+                "model": model,
+                "type": info.get("type") or dev_or_dict.get("type"),
+                "is_on": is_on,
+                "power_w": pwr,
+                "estimated_watts": dev_or_dict.get("estimated_watts"),
+            }),
+        )
+    except Exception as e:
+        log.warning("failed to record wemo energy sample for %s: %s", sn, e)
+
+
+def _sync_wemo_alias_references(saved: dict, alias: str) -> None:
+    """Keep SQLite device metadata and automation rule labels in sync on rename."""
+    host = saved.get("host")
+    if not host or not alias:
+        return
+    if getattr(state, "energy", None):
+        sn = _wemo_device_sn(saved)
+        t_str = str(saved.get("type") or "").lower()
+        dev_type = "smart_switch" if "switch" in t_str else "smart_plug"
+        try:
+            state.energy.upsert_device(
+                device_sn=sn,
+                name=alias,
+                model_name=saved.get("model"),
+                brand="wemo",
+                device_type=dev_type,
+                location_id=saved.get("location_id") or "maison",
+                metadata_json=json.dumps({
+                    "host": host,
+                    "port": saved.get("port"),
+                    "mac": saved.get("mac"),
+                    "serial": saved.get("serial"),
+                    "firmware": saved.get("firmware"),
+                    "model": saved.get("model"),
+                    "type": saved.get("type"),
+                    "estimated_watts": saved.get("estimated_watts"),
+                }),
+            )
+        except Exception as e:
+            log.warning("failed to sync wemo SQLite alias for %s: %s", sn, e)
+    if getattr(state, "automation", None) and hasattr(state.automation, "update_wemo_alias"):
+        try:
+            state.automation.update_wemo_alias(host, alias)
+        except Exception as e:
+            log.warning("failed to sync wemo automation alias for %s: %s", host, e)
+
+
+def _wemo_ui_signature(d: dict | None) -> tuple | None:
+    if not d:
+        return None
+    return (
+        state.wemo.is_online(d),
+        d.get("last_known_is_on"),
+        d.get("power_w"),
+        d.get("estimated_watts"),
+        d.get("last_error"),
+        d.get("host"),
+        d.get("alias"),
+    )
+
+
+async def _wemo_update_probe_and_notify(host: str, **kwargs) -> None:
+    before = _wemo_ui_signature(state.wemo.get(host) or state.wemo.get_by_identity(mac=kwargs.get("mac"), serial=kwargs.get("serial")))
+    state.wemo.update_probe(host, **kwargs)
+    after = _wemo_ui_signature(state.wemo.get(host))
+    if before != after:
+        await broadcast({
+            "type": "wemo_updated",
+            "data": {"host": host},
+        })
+
+
+async def wemo_reconciler_loop():
+    """Periodically probe saved WeMo plugs (every 60s) and re-run SSDP
+    discovery (startup + every 5 min) so newly plugged-in F7C063 units
+    auto-enroll and DHCP IP shifts reconcile transparently."""
+    await asyncio.sleep(4)
+    try:
+        log.info("wemo poller: running initial SSDP LAN discovery...")
+        await api_wemo_poll()
+    except Exception as e:
+        log.warning("wemo startup discovery failed: %s", e)
+
+    tick = 0
+    while True:
+        try:
+            await asyncio.sleep(WEMO_POLLER_INTERVAL_S)
+            tick += 1
+            if tick >= WEMO_DISCOVER_EVERY_N:
+                tick = 0
+                try:
+                    await api_wemo_poll()
+                    continue
+                except Exception as e:
+                    log.warning("wemo periodic discovery failed: %s", e)
+
+            now = time.time()
+            for d in state.wemo.list_devices():
+                fails = d.get("consecutive_failures") or 0
+                last_failed = d.get("last_failed_ts") or 0
+                wait_s = min(
+                    WEMO_POLLER_INTERVAL_S * (2 ** min(fails, 5)),
+                    WEMO_RECONCILER_MAX_BACKOFF_S,
+                )
+                if fails > 0 and (now - last_failed) < wait_s:
+                    continue
+                host = d.get("host")
+                if not host:
+                    continue
+                try:
+                    info = await wemo_client.status(host, port=d.get("port"))
+                    await _wemo_update_probe_and_notify(
+                        host,
+                        success=True,
+                        is_on=info.get("is_on"),
+                        model=info.get("model"),
+                        alias=info.get("alias"),
+                        power_w=info.get("power_w"),
+                        type_=info.get("type"),
+                        mac=info.get("mac"),
+                        port=info.get("port"),
+                        serial=info.get("serial"),
+                        firmware=info.get("firmware"),
+                    )
+                    saved_d = state.wemo.get(host) or d
+                    _record_wemo_energy(saved_d, info)
+                except Exception as e:
+                    await _wemo_update_probe_and_notify(
+                        host, success=False, error=str(e),
+                    )
+                    log.info("WeMo poller: %s offline (%s)", host, e)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log.warning("wemo poller loop iteration failed: %s", e)
+
+
+def _myq_equipment_status(door_state: str | None) -> int:
+    s = (door_state or "unknown").lower()
+    if s == "open":
+        return 1
+    if s in ("closing", "opening"):
+        return 2
+    if s == "stopped":
+        return 3
+    return 0
+
+
+def _record_myq_energy(d: dict) -> None:
+    """Record 1-minute garage door state & motor pulse sample in SQLite."""
+    if not getattr(state, "energy", None) or not d:
+        return
+    myq_reg = getattr(state, "myq", None)
+    sn = myq_reg.get_device_sn(d) if myq_reg else f"myq_{d.get('id', 'garage')}"
+    now = time.time()
+    alias = d.get("alias") or d.get("id") or "Porte de garage"
+    door_state = d.get("door_state") or "unknown"
+    eq_status = _myq_equipment_status(door_state)
+    pwr = myq_reg.active_power_w(d, now=now) if myq_reg else 0.0
+    loc_id = d.get("location_id") or "maison"
+
+    try:
+        state.energy.upsert_device(
+            device_sn=sn,
+            name=alias,
+            model_name=d.get("model") or "Chamberlain / LiftMaster myQ",
+            brand="myq",
+            device_type="garage_door",
+            location_id=loc_id,
+            metadata_json=json.dumps({
+                "id": d.get("id"),
+                "myq_name": d.get("myq_name"),
+                "ifttt_close_event": d.get("ifttt_close_event"),
+                "motor_watts": d.get("motor_watts"),
+            }),
+        )
+        state.energy.record_load(
+            device_sn=sn,
+            ts=now,
+            power_w=pwr,
+            equipment_status=eq_status,
+            state_json=json.dumps({
+                "id": d.get("id"),
+                "alias": alias,
+                "door_state": door_state,
+                "last_changed_ts": d.get("last_changed_ts"),
+                "last_event_source": d.get("last_event_source"),
+                "power_w": pwr,
+            }),
+        )
+    except Exception as e:
+        log.warning("failed to record myQ sample for %s: %s", sn, e)
+
+
+async def myq_poller_loop():
+    """Background poller for myQ garage doors:
+    - Polls read-only IMAP for myQ open/close alert emails (accelerated to 15s
+      right after a Close command so physical closure confirms rapidly).
+    - Records continuous 1-minute SQLite samples for every saved garage door.
+    """
+    await asyncio.sleep(6)
+    last_sample_bucket = 0
+    last_imap_poll_ts = 0.0
+
+    while True:
+        try:
+            now = time.time()
+            cfg = myq_creds.load_config()
+            base_interval = max(15, min(300, int(cfg.get("poll_interval_s") or 45)))
+            any_closing = any(
+                d.get("door_state") == "closing" for d in state.myq.list_devices()
+            )
+            fast_mode = any_closing or (now < getattr(state, "myq_fast_poll_until", 0.0))
+            eff_interval = 15 if fast_mode else base_interval
+
+            changed = False
+            imap_info = myq_creds.resolve_imap_credentials(cfg)
+            has_doors_or_auto = bool(state.myq.list_devices()) or bool(cfg.get("auto_discover_doors", True))
+
+            if imap_info.get("ready") and has_doors_or_auto and (now - last_imap_poll_ts) >= eff_interval:
+                last_imap_poll_ts = now
+                try:
+                    res = await myq_client.poll_imap_events(state.myq, cfg)
+                    if res.get("changed_ids"):
+                        changed = True
+                except Exception as e:
+                    log.info("myQ IMAP poll warning: %s", e)
+
+            # Settle optimistic "closing" state if IFTTT was fired and either
+            # IMAP is disabled (settle after 35s) or no Closed email arrived within 95s.
+            now = time.time()
+            settle_after = 95.0 if imap_info.get("ready") else 35.0
+            for d in state.myq.list_devices():
+                if d.get("door_state") == "closing":
+                    started = float(d.get("closing_started_ts") or d.get("last_changed_ts") or now)
+                    if (now - started) >= settle_after:
+                        state.myq.record_state_event(
+                            d["id"],
+                            "closed",
+                            event_ts=now,
+                            source="ifttt",
+                            summary="Fermeture via IFTTT (délai écoulé)",
+                        )
+                        changed = True
+
+            # Continuous 1-minute SQLite sample recording
+            cur_bucket = int(now // 60)
+            if cur_bucket != last_sample_bucket:
+                last_sample_bucket = cur_bucket
+                for d in state.myq.list_devices():
+                    _record_myq_energy(d)
+
+            if changed:
+                await broadcast({
+                    "type": "myq_updated",
+                    "data": {"devices": [_enrich_myq_for_ui(d) for d in state.myq.list_devices()]},
+                })
+
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log.warning("myQ poller loop iteration failed: %s", e)
+            await asyncio.sleep(15)
+
+
 def _db_pack_to_cloud_shape(row: dict) -> dict:
     """energy_db's per-row shape uses internal names; the UI + smart-charge
     expect the cloud's raw field names. Convert at the boundary so neither
@@ -3159,18 +3928,6 @@ async def sync_water_heater_consumption(device: dict[str, Any], initial: bool = 
         return
     try:
         if initial:
-            # Check for legacy inflated samples (>50 Wh per minute bucket)
-            db = state.energy
-            with db._conn() as c:
-                row = c.execute(
-                    "SELECT COUNT(*) FROM samples WHERE device_sn = ? AND output_wh > 50.0",
-                    (sn,),
-                ).fetchone()
-                bad_count = row[0] if row else 0
-            if bad_count > 10:
-                log.info("Purging %d legacy inflated samples for %s", bad_count, sn)
-                state.energy.delete_device_samples(sn)
-
             # Backfill past 30 days of daily consumption to establish baseline history
             daily_hist = await state.sinope.fetch_device_consumption(did, period="daily")
             for row in daily_hist:
@@ -3187,7 +3944,6 @@ async def sync_water_heater_consumption(device: dict[str, Any], initial: bool = 
 
         # Sync recent hourly consumption (typically last ~44-48 hours)
         hourly_hist = await state.sinope.fetch_device_consumption(did, period="hourly")
-        water_t = device.get("water_temperature_c")
         for row in hourly_hist:
             dt_str = row.get("date")
             wh = float(row.get("period") or 0.0)
@@ -3197,7 +3953,7 @@ async def sync_water_heater_consumption(device: dict[str, Any], initial: bool = 
                     device_sn=sn,
                     period_start_ts=int(dt.timestamp()),
                     wh=wh,
-                    water_temp_c=water_t,
+                    water_temp_c=None,
                 )
         log.info("Synchronized %d metered hourly intervals for %s", len(hourly_hist), sn)
     except Exception as e:
@@ -3223,14 +3979,13 @@ async def sinope_poller_loop():
                             device_type=d.get("device_type", "load"),
                             location_id=d.get("location_id"),
                         )
-                        # Water heaters (RM3500WF) do not stream real-time active power.
-                        # Record water temp with 0.0W load to prevent phantom accumulation.
-                        if d.get("is_water_heater"):
+                        if d.get("is_water_heater") or d.get("device_type") == "controller":
                             water_t = d.get("water_temperature_c")
+                            pwr_w = d.get("power_w") or 0.0
                             state.energy.record_load(
                                 device_sn=d["device_sn"],
                                 ts=now,
-                                power_w=0.0,
+                                power_w=pwr_w,
                                 temp_c=water_t,
                             )
                             is_init = d["id"] not in _water_heaters_initialized
@@ -3279,19 +4034,42 @@ async def sinope_poller_loop():
                                 asyncio.create_task(notifications.dispatch_alert(
                                     alert_key=f"leak_{d['device_sn']}",
                                     alert_type="water_leak",
-                                    title=f"🚨 WATER LEAK DETECTED: {dev_title} ({loc_title})",
+                                    title=f"🚨 FUITE D'EAU DÉTECTÉE : {dev_title} ({loc_title})",
                                     details={
-                                        "Device": dev_title,
-                                        "Room": d.get("room_name") or "Unknown",
-                                        "Location": loc_title,
-                                        "Leak Status": leak_st.upper(),
-                                        "Model": d.get("model") or "Sinopé Leak Sensor",
+                                        "Appareil": dev_title,
+                                        "Pièce": d.get("room_name") or "Non spécifiée",
+                                        "Emplacement": loc_title,
+                                        "État du capteur": leak_st.upper(),
+                                        "Modèle": d.get("model") or "Détecteur de fuite Sinopé",
                                     },
-                                    message=f"Water leak sensor '{dev_title}' in {loc_title} ({d.get('room_name')}) reported a leak event ({leak_st})! Immediate inspection recommended.",
+                                    message=f"Le détecteur de fuite « {dev_title} » à {loc_title} ({d.get('room_name') or 'pièce non précisée'}) signale une présence d'eau ({leak_st}) ! Vérification immédiate recommandée.",
                                     level="critical",
                                 ))
                             elif not leak_st or leak_st in ("dry", "ok", "normal", "idle", "none", "0", "false"):
                                 notifications.clear_alert_state(f"leak_{d['device_sn']}")
+
+                        # Disconnected water protection device alert (leak sensors & valves)
+                        if d.get("device_type") in ("leak_sensor", "valve"):
+                            if d.get("is_disconnected"):
+                                hours_off = d.get("hours_offline")
+                                off_txt = f"{hours_off} h hors ligne" if hours_off else "hors ligne"
+                                asyncio.create_task(notifications.dispatch_alert(
+                                    alert_key=f"disconnect_{d['device_sn']}",
+                                    alert_type="water_leak",
+                                    title=f"🚨 PROTECTION D'EAU COMPROMISE : {dev_title} ({loc_title})",
+                                    details={
+                                        "Appareil": dev_title,
+                                        "Pièce": d.get("room_name") or "Non spécifiée",
+                                        "Emplacement": loc_title,
+                                        "État": f"DÉCONNECTÉ ({off_txt})",
+                                        "Modèle": d.get("model") or "Appareil Sinopé",
+                                        "Impact": "La valve principale pourrait ne pas fermer l'eau automatiquement en cas de fuite près de ce capteur.",
+                                    },
+                                    message=f"L'appareil de sécurité d'eau « {dev_title} » à {loc_title} est déconnecté ({off_txt}).",
+                                    level="critical",
+                                ))
+                            elif not d.get("is_disconnected"):
+                                notifications.clear_alert_state(f"disconnect_{d['device_sn']}")
 
                         # 2. Freeze warning on thermostats
                         if temp_c is not None:
@@ -3301,15 +4079,15 @@ async def sinope_poller_loop():
                                 asyncio.create_task(notifications.dispatch_alert(
                                     alert_key=f"freeze_{d['device_sn']}",
                                     alert_type="freeze",
-                                    title=f"❄️ Freeze Warning: {dev_title} ({temp_c:.1f}°C)",
+                                    title=f"❄️ Alerte de gel : {dev_title} ({temp_c:.1f} °C)",
                                     details={
-                                        "Device": dev_title,
-                                        "Room": d.get("room_name") or "Unknown",
-                                        "Location": loc_title,
-                                        "Temperature": f"{temp_c:.1f}°C",
-                                        "Freeze Threshold": f"{freeze_limit:.1f}°C",
+                                        "Appareil": dev_title,
+                                        "Pièce": d.get("room_name") or "Non spécifiée",
+                                        "Emplacement": loc_title,
+                                        "Température": f"{temp_c:.1f} °C",
+                                        "Seuil de gel": f"{freeze_limit:.1f} °C",
                                     },
-                                    message=f"Room temperature at {loc_title} ({dev_title}) dropped to {temp_c:.1f}°C (threshold: {freeze_limit:.1f}°C). Risk of freezing pipes.",
+                                    message=f"La température mesurée à {loc_title} ({dev_title}) est descendue à {temp_c:.1f} °C (seuil : {freeze_limit:.1f} °C). Risque de gel de la tuyauterie.",
                                     level="warning",
                                 ))
                             elif temp_c >= freeze_limit + 1.0:
@@ -3322,6 +4100,38 @@ async def sinope_poller_loop():
         await asyncio.sleep(180)
 
 
+def _record_daikin_device_sample(d: dict[str, Any], now: float) -> None:
+    """Upsert Daikin thermostat metadata and record 1-min sample including indoor/outdoor humidity."""
+    state.energy.upsert_device(
+        device_sn=d["device_sn"],
+        name=d["name"],
+        model_name=d.get("model"),
+        brand="daikin",
+        device_type="thermostat",
+        location_id=d.get("location_id"),
+    )
+    power_w = d.get("power_w") or 0.0
+    details = dict(d.get("state_details") or {})
+    if d.get("hum_indoor") is not None:
+        details["hum_indoor"] = d["hum_indoor"]
+    if d.get("hum_outdoor") is not None:
+        details["hum_outdoor"] = d["hum_outdoor"]
+    if d.get("heat_setpoint_c") is not None:
+        details["heat_setpoint_c"] = d["heat_setpoint_c"]
+    if d.get("cool_setpoint_c") is not None:
+        details["cool_setpoint_c"] = d["cool_setpoint_c"]
+
+    state.energy.record_thermostat(
+        device_sn=d["device_sn"],
+        ts=now,
+        power_w=power_w,
+        temp_c=d.get("temp_indoor_c"),
+        outdoor_temp_c=d.get("temp_outdoor_c"),
+        equipment_status=d.get("equipment_status"),
+        state_json=json.dumps(details),
+    )
+
+
 async def daikin_poller_loop():
     """Periodically poll Daikin Wi-Fi thermostats via Open API (every 180s) and record samples."""
     await asyncio.sleep(8)
@@ -3332,27 +4142,12 @@ async def daikin_poller_loop():
                 if devs:
                     now = time.time()
                     for d in devs:
-                        state.energy.upsert_device(
-                            device_sn=d["device_sn"],
-                            name=d["name"],
-                            model_name=d.get("model"),
-                            brand="daikin",
-                            device_type="thermostat",
-                            location_id=d.get("location_id"),
-                        )
-                        power_w = d.get("power_w") or 0.0
+                        _record_daikin_device_sample(d, now)
                         temp_indoor = d.get("temp_indoor_c")
-                        temp_outdoor = d.get("temp_outdoor_c")
-                        eq_status = d.get("equipment_status")
-                        state.energy.record_thermostat(
-                            device_sn=d["device_sn"],
-                            ts=now,
-                            power_w=power_w,
-                            temp_c=temp_indoor,
-                            outdoor_temp_c=temp_outdoor,
-                            equipment_status=eq_status,
-                            state_json=json.dumps(d.get("state_details") or {}),
-                        )
+                        loc_id = d.get("location_id")
+                        if loc_id and d.get("geofencing_away") is not None:
+                            d_mode = "away" if d["geofencing_away"] else "home"
+                            locations.sync_daikin_location_mode(loc_id, d_mode)
 
                         # Freeze warning alert on thermostats
                         if temp_indoor is not None:
@@ -3364,25 +4159,90 @@ async def daikin_poller_loop():
                                 asyncio.create_task(notifications.dispatch_alert(
                                     alert_key=f"freeze_{d['device_sn']}",
                                     alert_type="freeze",
-                                    title=f"❄️ Freeze Warning: {dev_title} ({temp_indoor:.1f}°C)",
+                                    title=f"❄️ Alerte de gel : {dev_title} ({temp_indoor:.1f} °C)",
                                     details={
-                                        "Device": dev_title,
-                                        "Brand": "Daikin",
-                                        "Location": loc_title,
-                                        "Temperature": f"{temp_indoor:.1f}°C",
-                                        "Freeze Threshold": f"{freeze_limit:.1f}°C",
+                                        "Appareil": dev_title,
+                                        "Marque": "Daikin",
+                                        "Emplacement": loc_title,
+                                        "Température": f"{temp_indoor:.1f} °C",
+                                        "Seuil de gel": f"{freeze_limit:.1f} °C",
                                     },
-                                    message=f"Daikin One thermostat '{dev_title}' at {loc_title} reported room temperature dropped to {temp_indoor:.1f}°C (threshold: {freeze_limit:.1f}°C). Risk of freezing pipes.",
+                                    message=f"Le thermostat Daikin One « {dev_title} » à {loc_title} indique une température de {temp_indoor:.1f} °C (seuil : {freeze_limit:.1f} °C). Risque de gel de la tuyauterie.",
                                     level="warning",
                                 ))
                             elif temp_indoor >= freeze_limit + 1.0:
                                 notifications.clear_alert_state(f"freeze_{d['device_sn']}")
+                    try:
+                        await daikin_rules.check_and_execute_rules(
+                            state.daikin,
+                            airthings_devices=state.airthings.get_cached_devices(),
+                            hilo_challenges=state.hilo.get_cached_challenges(),
+                        )
+                    except Exception as re:
+                        log.warning("daikin_rules check failed in poller: %s", re)
+                    await _evaluate_automations_now()
                     await broadcast_status("telemetry")
         except asyncio.CancelledError:
             break
         except Exception as e:
             log.warning("daikin_poller_loop failed: %s", e)
         await asyncio.sleep(180)
+
+
+def _build_outdoor_temps_map() -> dict[str, float]:
+    """Return latest measured outdoor temperature (°C) keyed by location_id (e.g. 'maison')."""
+    out: dict[str, float] = {}
+    daikin_obj = getattr(state, "daikin", None)
+    if not daikin_obj:
+        return out
+    for d in daikin_obj.get_cached_devices():
+        if not isinstance(d, dict) or d.get("online") is False:
+            continue
+        t_out = d.get("temp_outdoor_c")
+        if t_out is None:
+            continue
+        loc_id = str(d.get("location_id") or "maison").strip().lower()
+        if loc_id:
+            try:
+                out[loc_id] = float(t_out)
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def _build_automation_soc_maps() -> tuple[dict[str, float], dict[str, bool], str | None]:
+    active_sn = state.device.device_sn if state.device else None
+    active_model_code = getattr(state.device, "model_code", None) if state.device else None
+    cloud = state.last_cloud_meta or {}
+    devs_telemetry = (cloud.get("devices_telemetry") or {}) if isinstance(cloud, dict) else {}
+    model_code_by_sn = {
+        str(d.get("device_sn")): (
+            int(d.get("model_code")) if d.get("model_code") is not None else None
+        )
+        for d in (cloud.get("devices") or [])
+        if d.get("device_sn") is not None
+    }
+    soc_by_sn: dict[str, float] = {}
+    online_by_sn: dict[str, bool] = {}
+    for sn, entry in devs_telemetry.items():
+        t = (entry or {}).get("telemetry") or {}
+        online_by_sn[sn] = (t.get("device_online") is not False)
+        if t.get("device_online") is False:
+            continue
+        bp_dev = t.get("battery_percent")
+        if bp_dev is not None:
+            soc_by_sn[sn] = _system_soc_pct(
+                float(bp_dev), sn, model_code_by_sn.get(str(sn)),
+            )
+    if active_sn and state.last_status:
+        online_by_sn[active_sn] = (state.last_status.get("device_online") is not False)
+        bp = state.last_status.get("battery_percent")
+        if (bp is not None and active_sn not in soc_by_sn
+                and state.last_status.get("device_online") is not False):
+            soc_by_sn[active_sn] = _system_soc_pct(
+                float(bp), active_sn, active_model_code,
+            )
+    return soc_by_sn, online_by_sn, active_sn
 
 
 async def hilo_poller_loop():
@@ -3394,6 +4254,7 @@ async def hilo_poller_loop():
                 res = await state.hilo.poll_all_locations()
                 meters = res.get("meters", [])
                 devices = res.get("devices", [])
+                challenges = res.get("challenges", [])
                 if meters or devices:
                     now = time.time()
                     for m in meters:
@@ -3427,6 +4288,30 @@ async def hilo_poller_loop():
                                 power_w=d.get("power_w", 0.0),
                                 temp_c=d.get("temp_c"),
                             )
+                if daikin_creds.has_credentials():
+                    try:
+                        await daikin_rules.check_and_execute_rules(
+                            state.daikin,
+                            airthings_devices=state.airthings.get_cached_devices(),
+                            hilo_challenges=challenges or state.hilo.get_cached_challenges(),
+                        )
+                    except Exception as re:
+                        log.warning("daikin_rules check failed in hilo poller: %s", re)
+                try:
+                    tz_off = int(device_location.get_tz_offset() or 0)
+                    soc_by_sn, online_by_sn, active_sn = _build_automation_soc_maps()
+                    await state.automation.evaluate(
+                        soc_by_sn,
+                        active_sn=active_sn,
+                        tz_offset=tz_off,
+                        online_by_sn=online_by_sn,
+                        airthings_devices=state.airthings.get_cached_devices(),
+                        hilo_challenges=challenges or state.hilo.get_cached_challenges(),
+                        outdoor_temps=_build_outdoor_temps_map(),
+                    )
+                except Exception as ae:
+                    log.warning("automation evaluate failed in hilo poller: %s", ae)
+                if meters or devices or challenges:
                     await broadcast_status("telemetry")
         except asyncio.CancelledError:
             break
@@ -3507,14 +4392,14 @@ async def midea_poller_loop():
                             await notifications.dispatch_alert(
                                 alert_key=f"midea_tank_full_{d['device_id']}",
                                 alert_type="tank_full",
-                                title=f"Bac plein: {d.get('name')}",
+                                title=f"Bac plein : {d.get('name')}",
                                 details={
                                     "Appareil": d.get("name"),
                                     "Emplacement": loc_name,
                                     "Humidité actuelle": f"{d.get('current_humidity')}%",
                                     "Statut": "Bac d'eau plein ⚠️ (Compresseur arrêté)",
                                 },
-                                message=f"Le réservoir du déshumidificateur '{d.get('name')}' est plein. Veuillez vider le bac pour relancer l'appareil.",
+                                message=f"Le réservoir du déshumidificateur « {d.get('name')} » est plein. Veuillez vider le bac pour relancer l'appareil.",
                                 level="warning",
                             )
                     await broadcast_status("telemetry")
@@ -3548,11 +4433,122 @@ async def midea_schedule_loop():
                         except Exception as e:
                             log.warning("failed to record dehumidifier sample on schedule exec: %s", e)
                 await broadcast_status("telemetry")
+            if daikin_creds.has_credentials():
+                applied_daikin = await daikin_rules.check_and_execute_rules(
+                    state.daikin,
+                    airthings_devices=state.airthings.get_cached_devices(),
+                    hilo_challenges=state.hilo.get_cached_challenges(),
+                )
+                if applied_daikin:
+                    await broadcast_status("telemetry")
+            try:
+                tz_off = int(device_location.get_tz_offset() or 0)
+                soc_by_sn, online_by_sn, active_sn = _build_automation_soc_maps()
+                await state.automation.evaluate(
+                    soc_by_sn,
+                    active_sn=active_sn,
+                    tz_offset=tz_off,
+                    online_by_sn=online_by_sn,
+                    airthings_devices=state.airthings.get_cached_devices(),
+                    hilo_challenges=state.hilo.get_cached_challenges(),
+                    outdoor_temps=_build_outdoor_temps_map(),
+                )
+            except Exception as ae:
+                log.warning("automation evaluate error in schedule loop: %s", ae)
         except asyncio.CancelledError:
             break
         except Exception as e:
             log.warning("midea_schedule_loop error: %s", e)
         await asyncio.sleep(30)
+
+
+async def airthings_poller_loop():
+    """Poll Airthings Cloud API every 5 min (300s) and record 1-min samples to SQLite."""
+    await asyncio.sleep(7)
+    cloud_tick = 5  # Force immediate cloud poll on first iteration
+    while True:
+        try:
+            if airthings_creds.has_credentials():
+                cloud_tick += 1
+                if cloud_tick >= 5 or not state.airthings.get_cached_devices():
+                    devs = await state.airthings.poll_all_locations()
+                    cloud_tick = 0
+                else:
+                    devs = state.airthings.get_cached_devices()
+
+                if devs:
+                    now = time.time()
+                    for d in devs:
+                        state.energy.upsert_device(
+                            device_sn=d["device_sn"],
+                            name=d.get("name"),
+                            model_name=d.get("model") or d.get("device_type"),
+                            brand="airthings",
+                            device_type="iaq_sensor",
+                            location_id=d.get("location_id"),
+                        )
+                        state.energy.record_airthings_sensor(d["device_sn"], now, d)
+
+                        # Radon Health Canada Action Alert (>= 200 Bq/m³)
+                        radon_bq = d.get("radon_short_term_bq")
+                        if radon_bq is not None:
+                            if float(radon_bq) >= airthings_client.RADON_HIGH_THRESHOLD_BQ:
+                                loc_id = d.get("location_id", "maison")
+                                loc_cfg = locations.get_location(loc_id) or {}
+                                loc_name = loc_cfg.get("name", loc_id.capitalize())
+                                radon_pci = d.get("radon_short_term_pci")
+                                asyncio.create_task(notifications.dispatch_alert(
+                                    alert_key=f"radon_high_{d['device_sn']}",
+                                    alert_type="radon_high",
+                                    title=f"☢️ Radon élevé : {d.get('name')} ({radon_bq:.0f} Bq/m³)",
+                                    details={
+                                        "Appareil": d.get("name"),
+                                        "Emplacement": loc_name,
+                                        "Radon (Court terme)": f"{radon_bq:.0f} Bq/m³ ({radon_pci} pCi/L)",
+                                        "Radon (Long terme)": f"{d.get('radon_long_term_bq') or radon_bq:.0f} Bq/m³",
+                                        "Seuil Santé Canada": "200 Bq/m³ (5.4 pCi/L)",
+                                    },
+                                    message=(
+                                        f"Le moniteur Airthings '{d.get('name')}' ({loc_name}) rapporte un niveau de radon "
+                                        f"de {radon_bq:.0f} Bq/m³ ({radon_pci} pCi/L), dépassant le seuil d'action de "
+                                        f"Santé Canada (200 Bq/m³). La ventilation Daikin peut être activée automatiquement."
+                                    ),
+                                    level="warning",
+                                ))
+                            elif float(radon_bq) < airthings_client.RADON_HIGH_THRESHOLD_BQ - 15.0:
+                                notifications.clear_alert_state(f"radon_high_{d['device_sn']}")
+
+                    # Evaluate Daikin circulation rules and general Automation rules against latest Airthings data
+                    if daikin_creds.has_credentials():
+                        try:
+                            await daikin_rules.check_and_execute_rules(
+                                state.daikin,
+                                airthings_devices=devs,
+                                hilo_challenges=state.hilo.get_cached_challenges(),
+                            )
+                        except Exception as re:
+                            log.warning("daikin_rules check failed in airthings poller: %s", re)
+                    try:
+                        tz_off = int(device_location.get_tz_offset() or 0)
+                        soc_by_sn, online_by_sn, active_sn = _build_automation_soc_maps()
+                        await state.automation.evaluate(
+                            soc_by_sn,
+                            active_sn=active_sn,
+                            tz_offset=tz_off,
+                            online_by_sn=online_by_sn,
+                            airthings_devices=devs,
+                            hilo_challenges=state.hilo.get_cached_challenges(),
+                            outdoor_temps=_build_outdoor_temps_map(),
+                        )
+                    except Exception as ae:
+                        log.warning("automation evaluate failed in airthings poller: %s", ae)
+
+                    await broadcast_status("telemetry")
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log.warning("airthings_poller_loop error: %s", e)
+        await asyncio.sleep(60)
 
 
 async def tesla_poller_loop():
@@ -3661,6 +4657,7 @@ async def lifespan(app: FastAPI):
     state.midea_poller_task = asyncio.create_task(midea_poller_loop())
     state.midea_schedule_task = asyncio.create_task(midea_schedule_loop())
     state.tesla_poller_task = asyncio.create_task(tesla_poller_loop())
+    state.airthings_poller_task = asyncio.create_task(airthings_poller_loop())
     # Daily AI-insights auto-run is intentionally NOT started here.
     # The /api/algorithm/review_now endpoint still works for on-demand
     # reviews; this commit just removes the background daily trigger.
@@ -3668,6 +4665,8 @@ async def lifespan(app: FastAPI):
     # in place so re-enabling is a one-line change once we wire up the
     # per-device opt-in checkbox.
     state.kasa_reconciler_task = asyncio.create_task(kasa_reconciler_loop())
+    state.wemo_poller_task = asyncio.create_task(wemo_reconciler_loop())
+    state.myq_poller_task = asyncio.create_task(myq_poller_loop())
     state.forecast_recorder_task = asyncio.create_task(forecast_recorder_loop())
     # Backup runs daily at the user-configured local time. The schedule
     # callback re-reads settings on every iteration so the user can
@@ -3697,8 +4696,16 @@ async def lifespan(app: FastAPI):
         state.midea_poller_task.cancel()
     if getattr(state, "midea_schedule_task", None):
         state.midea_schedule_task.cancel()
+    if getattr(state, "tesla_poller_task", None):
+        state.tesla_poller_task.cancel()
+    if getattr(state, "airthings_poller_task", None):
+        state.airthings_poller_task.cancel()
     if getattr(state, "kasa_reconciler_task", None):
         state.kasa_reconciler_task.cancel()
+    if getattr(state, "wemo_poller_task", None):
+        state.wemo_poller_task.cancel()
+    if getattr(state, "myq_poller_task", None):
+        state.myq_poller_task.cancel()
     if getattr(state, "forecast_recorder_task", None):
         state.forecast_recorder_task.cancel()
     if getattr(state, "backup_task", None):
@@ -3709,7 +4716,7 @@ async def lifespan(app: FastAPI):
         pass
 
 
-app = FastAPI(title="Jackery 5000 Plus Monitor", lifespan=lifespan)
+app = FastAPI(title="Vigie — Domotique & Énergie", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -3731,7 +4738,8 @@ api_auth.install(
     # Pre-auth restore: lets a fresh install pull data from backup
     # before creating an admin account. The endpoint itself verifies
     # auth.has_user() == False — see _require_no_user().
-    extra_public_prefixes=("/api/backup/setup_restore/",),
+    # /api/myq/webhook/ validates its own per-instance secret token via compare_digest.
+    extra_public_prefixes=("/api/backup/setup_restore/", "/api/myq/webhook/"),
 )
 
 # Advisor routes + daily loop. The helpers tuple injects the three
@@ -5418,18 +6426,257 @@ async def api_clear_credentials():
     return {"ok": True, **{k: v for k, v in result.items() if k != "ok"}}
 
 
+async def _evaluate_automations_now() -> list[dict]:
+    """Run an immediate evaluation pass of all automation rules."""
+    try:
+        tz_off = int(device_location.get_tz_offset() or 0)
+        soc_by_sn, online_by_sn, active_sn = _build_automation_soc_maps()
+        return await state.automation.evaluate(
+            soc_by_sn,
+            active_sn=active_sn,
+            tz_offset=tz_off,
+            online_by_sn=online_by_sn,
+            airthings_devices=state.airthings.get_cached_devices(),
+            hilo_challenges=state.hilo.get_cached_challenges(),
+            outdoor_temps=_build_outdoor_temps_map(),
+        )
+    except Exception as e:
+        log.warning("Immediate automation evaluation failed: %s", e)
+        return []
+
+
 @app.get("/api/automation/rules")
 def api_automation_list():
     return {"rules": state.automation.list_rules()}
 
 
 @app.post("/api/automation/rules")
-def api_automation_upsert(body: dict):
+async def api_automation_upsert(body: dict):
     try:
         rule = state.automation.upsert(body or {})
     except AutomationError as e:
         raise HTTPException(400, str(e)) from e
+    asyncio.create_task(_evaluate_automations_now())
     return {"ok": True, "rule": rule}
+
+
+@app.post("/api/automation/presets/peak_events")
+async def api_automation_create_peak_presets():
+    """Create or update standard Hilo / Hydro-Québec Flex D peak event automation rules."""
+    # Resolve Kasa plug used for Jackery charging (fallback to 192.168.86.58 Salle mécanique)
+    kasa_host = "192.168.86.58"
+    kasa_alias = "Salle mécanique"
+    for r in state.automation.list_rules():
+        if r.get("action_type", "kasa") == "kasa" and r.get("kasa_host"):
+            kasa_host = str(r["kasa_host"])
+            kasa_alias = str(r.get("kasa_alias") or kasa_host)
+            break
+
+    presets = [
+        {
+            "id": "peak_daikin_fan_off",
+            "name": "Pointe (Pendant) — Brassage d'air Daikin arrêté",
+            "enabled": True,
+            "conditions": [{"type": "peak_event", "operator": "=", "value": "active"}],
+            "action_type": "daikin_fan",
+            "daikin_device_id": "all",
+            "daikin_device_name": "Tous les thermostats Daikin",
+            "daikin_fan_mode": "off",
+            "daikin_duration_min": 0,
+            "daikin_fan_speed": 0,
+            "action": "off",
+        },
+        {
+            "id": "peak_daikin_preheat_plus2",
+            "name": "Pointe (Préchauffage) — Température Daikin +2 °C",
+            "enabled": True,
+            "conditions": [{"type": "peak_event", "operator": "=", "value": "preheat"}],
+            "action_type": "daikin_temp",
+            "daikin_device_id": "all",
+            "daikin_device_name": "Tous les thermostats Daikin",
+            "daikin_temp_mode": "offset",
+            "daikin_temp_delta": 2.0,
+            "action": "on",
+        },
+        {
+            "id": "peak_daikin_active_minus4",
+            "name": "Pointe (Pendant) — Température Daikin -4 °C",
+            "enabled": True,
+            "conditions": [{"type": "peak_event", "operator": "=", "value": "active"}],
+            "action_type": "daikin_temp",
+            "daikin_device_id": "all",
+            "daikin_device_name": "Tous les thermostats Daikin",
+            "daikin_temp_mode": "offset",
+            "daikin_temp_delta": -4.0,
+            "action": "on",
+        },
+        {
+            "id": "peak_daikin_recovery_restore",
+            "name": "Pointe (Fin) — Rétablir la température Daikin",
+            "enabled": True,
+            "conditions": [{"type": "peak_event", "operator": "=", "value": "recovery"}],
+            "action_type": "daikin_temp",
+            "daikin_device_id": "all",
+            "daikin_device_name": "Tous les thermostats Daikin",
+            "daikin_temp_mode": "restore",
+            "action": "off",
+        },
+        {
+            "id": "peak_midea_off",
+            "name": "Pointe (Pendant) — Déshumidificateurs arrêtés",
+            "enabled": True,
+            "conditions": [{"type": "peak_event", "operator": "=", "value": "active"}],
+            "action_type": "midea_dehumidifier",
+            "midea_device_id": "all",
+            "midea_device_name": "Tous les déshumidificateurs Danby",
+            "action": "off",
+        },
+        {
+            "id": "peak_midea_restore",
+            "name": "Pointe (Fin) — Rétablir les déshumidificateurs",
+            "enabled": True,
+            "conditions": [{"type": "peak_event", "operator": "=", "value": "recovery"}],
+            "action_type": "midea_dehumidifier",
+            "midea_device_id": "all",
+            "midea_device_name": "Tous les déshumidificateurs Danby",
+            "action": "restore",
+        },
+        {
+            "id": "peak_kasa_jackery_off",
+            "name": "Pointe (Pendant) — Prise Kasa Jackery éteinte",
+            "enabled": True,
+            "conditions": [{"type": "peak_event", "operator": "=", "value": "active"}],
+            "action_type": "kasa",
+            "kasa_host": kasa_host,
+            "kasa_alias": kasa_alias,
+            "action": "off",
+        },
+        {
+            "id": "peak_jackery_85_during_peak",
+            "name": "Pointe (Pendant) — Batteries Jackery limitées à 85 %",
+            "enabled": True,
+            "conditions": [{"type": "peak_event", "operator": "=", "value": "active"}],
+            "action_type": "jackery_setting",
+            "setting": "battery_saving",
+            "action": "on",
+            "jackery_device_sn": "all",
+            "jackery_device_name": "Toutes les batteries Jackery",
+        },
+        {
+            "id": "peak_jackery_100_scheduled",
+            "name": "Pointe programmée — Batteries Jackery à 100 %",
+            "enabled": True,
+            "conditions": [{"type": "peak_event", "operator": "=", "value": "scheduled"}],
+            "action_type": "jackery_setting",
+            "setting": "battery_saving",
+            "action": "off",
+            "jackery_device_sn": "all",
+            "jackery_device_name": "Toutes les batteries Jackery",
+        },
+        {
+            "id": "peak_jackery_85_normal",
+            "name": "Hors pointe programmée — Batteries Jackery à 85 %",
+            "enabled": True,
+            "conditions": [{"type": "peak_event", "operator": "=", "value": "none"}],
+            "action_type": "jackery_setting",
+            "setting": "battery_saving",
+            "action": "on",
+            "jackery_device_sn": "all",
+            "jackery_device_name": "Toutes les batteries Jackery",
+        },
+    ]
+
+    created_rules = []
+    for p in presets:
+        created_rules.append(state.automation.upsert(p))
+
+    # Also ensure Daikin per-device circulation rules include a top-priority rule
+    # that stops circulation (0 min/h) during active peak events so fallback doesn't override it.
+    try:
+        all_daikin_rules = daikin_rules.load_all()
+        target_daikin_ids = set(all_daikin_rules.keys())
+        for d in state.daikin.get_cached_devices():
+            did = str(d.get("id") or "").removeprefix("daikin_")
+            if did:
+                target_daikin_ids.add(did)
+        for did in target_daikin_ids:
+            cfg = daikin_rules.get_rules(did)
+            existing_list = cfg.get("rules") or []
+            has_peak_rule = any(
+                r.get("id") == "rule_peak_fan_off"
+                or (r.get("conditions") or {}).get("peak_event") == "active"
+                for r in existing_list
+            )
+            if not has_peak_rule:
+                peak_circ_rule = {
+                    "id": "rule_peak_fan_off",
+                    "name": "Événement de pointe (Brassage arrêté)",
+                    "enabled": True,
+                    "conditions": {"peak_event": "active"},
+                    "action": {
+                        "duration_min": 0,
+                        "fan_circulate": 0,
+                        "fan_circulate_duration": 0,
+                        "fan_circulate_speed": 0,
+                        "fan_circulate_start": "00:00",
+                        "fan_circulate_stop": "23:45",
+                    },
+                }
+                cfg["rules"] = [peak_circ_rule, *existing_list]
+                daikin_rules.set_rules(did, cfg)
+    except Exception as e:
+        log.warning("Failed adding peak_event circulation rule to daikin_rules: %s", e)
+
+    asyncio.create_task(_evaluate_automations_now())
+    return {"ok": True, "created_count": len(created_rules), "rules": state.automation.list_rules()}
+
+
+@app.post("/api/automation/presets/sinope_outdoor_maison")
+async def api_automation_create_sinope_outdoor_presets():
+    """Create or update outdoor temperature hysteresis rules for Sinopé at Maison only (Chalet excluded):
+    - Outdoor temp >= 10 °C -> Sinopé Maison set to Away ('away')
+    - Outdoor temp < 5 °C  -> Sinopé Maison set to Home ('home')
+    Provides a 5 °C hysteresis band [5 °C, 10 °C).
+    """
+    presets = [
+        {
+            "id": "sinope_maison_away_10c",
+            "name": "Douceur extérieure (≥ 10 °C) — Sinopé Maison en mode Absent",
+            "enabled": True,
+            "conditions": [
+                {
+                    "type": "outdoor_temp",
+                    "operator": ">=",
+                    "value": 10.0,
+                    "location_id": "maison",
+                }
+            ],
+            "action_type": "sinope_mode",
+            "sinope_location_id": "maison",
+            "sinope_location_name": "Maison",
+            "action": "away",
+        },
+        {
+            "id": "sinope_maison_home_5c",
+            "name": "Froid extérieur (< 5 °C) — Sinopé Maison en mode Présent",
+            "enabled": True,
+            "conditions": [
+                {
+                    "type": "outdoor_temp",
+                    "operator": "<",
+                    "value": 5.0,
+                    "location_id": "maison",
+                }
+            ],
+            "action_type": "sinope_mode",
+            "sinope_location_id": "maison",
+            "sinope_location_name": "Maison",
+            "action": "home",
+        },
+    ]
+    created_rules = [state.automation.upsert(p) for p in presets]
+    asyncio.create_task(_evaluate_automations_now())
+    return {"ok": True, "created_count": len(created_rules), "rules": state.automation.list_rules()}
 
 
 @app.delete("/api/automation/rules/{rule_id}")
@@ -5460,7 +6707,10 @@ def api_automation_rule_history(rule_id: str, days: int = 30):
     # the host recorded on the most recent firing.
     rule = next((r for r in state.automation.list_rules()
                  if r.get("id") == rule_id), None)
-    kasa_host = (rule or {}).get("kasa_host")
+    if rule and rule.get("action_type") == "wemo" and rule.get("wemo_host"):
+        kasa_host = f"wemo:{rule['wemo_host']}"
+    else:
+        kasa_host = (rule or {}).get("kasa_host")
     if not kasa_host and firings:
         kasa_host = firings[0]["kasa_host"]
     intervals = (state.energy.automation_on_intervals(kasa_host, days=days)
@@ -5543,33 +6793,21 @@ async def api_locations_assign_jackery(req: Request):
     return {"ok": ok, "locations": locations.list_locations()}
 
 
-@app.post("/api/locations/{location_id}/mode")
-async def api_locations_set_mode(location_id: str, req: Request):
-    try:
-        body = await req.json()
-    except Exception:
-        raise HTTPException(400, "invalid JSON")
-    if not isinstance(body, dict):
-        raise HTTPException(400, "expected JSON object")
-    mode = (body.get("mode") or "").strip().lower()
-    if mode not in ("home", "away"):
-        raise HTTPException(400, "mode must be 'home' or 'away'")
-
-    # 'system' can be 'sinope' (default), 'daikin', or 'both'
-    system = (body.get("system") or "sinope").strip().lower()
-    if system not in ("sinope", "daikin", "both"):
-        raise HTTPException(400, "system must be 'sinope', 'daikin', or 'both'")
-
+async def _apply_location_occupancy_mode(
+    location_id: str,
+    mode: str,
+    *,
+    system: str = "sinope",
+    away_setpoint_c: float | None = None,
+    strict_cloud: bool = False,
+) -> dict[str, Any]:
+    """Apply Home ('home') or Away ('away') occupancy mode to 'sinope', 'daikin', or 'both' for a single location."""
     loc = locations.get_location(location_id)
     if not loc:
-        raise HTTPException(404, f"Location '{location_id}' not found")
+        raise ValueError(f"Location '{location_id}' not found")
 
-    away_sp = body.get("away_setpoint_c")
-    if away_sp is not None:
-        try:
-            away_sp = max(5.0, min(30.0, round(float(away_sp) * 2.0) / 2.0))
-        except (TypeError, ValueError):
-            raise HTTPException(400, "invalid away_setpoint_c")
+    if away_setpoint_c is not None:
+        away_sp = max(5.0, min(30.0, round(float(away_setpoint_c) * 2.0) / 2.0))
     else:
         away_sp = float(loc.get("away_setpoint_c") or (12.0 if loc["id"] == "chalet" else 16.0))
 
@@ -5579,21 +6817,25 @@ async def api_locations_set_mode(location_id: str, req: Request):
 
     updated_devices: list[dict[str, Any]] = []
     errors: list[str] = []
+    neviweb_synced = False
+    cloud_err: Exception | None = None
 
     # 1. Handle Sinopé / Neviweb occupancy mode
     if system in ("sinope", "both"):
-        neviweb_synced = False
         if sinope_creds.has_credentials():
             try:
                 await state.sinope.set_location_mode(location_id, mode)
                 neviweb_synced = True
             except Exception as e:
+                cloud_err = e
                 log.warning("Neviweb native location mode call failed for %s (%s): %s", location_id, mode, e)
 
         loc_devs = state.sinope.get_cached_devices(location_id)
         thermostats = [d for d in loc_devs if d.get("device_type") == "thermostat"]
 
         if not neviweb_synced:
+            if strict_cloud and sinope_creds.has_credentials() and cloud_err is not None and not thermostats:
+                raise RuntimeError(f"Neviweb location mode failed for {location_id}: {cloud_err}") from cloud_err
             # Fallback or mock/offline mode: adjust individual Sinopé thermostat setpoints directly
             if mode == "away":
                 for d in thermostats:
@@ -5621,6 +6863,8 @@ async def api_locations_set_mode(location_id: str, req: Request):
                     except Exception as e:
                         log.warning("Failed restoring Home setpoint on Sinopé %s: %s", did, e)
                         errors.append(f"{d.get('name', did)}: {e}")
+            if strict_cloud and sinope_creds.has_credentials() and not updated_devices and (errors or cloud_err):
+                raise RuntimeError(f"Sinopé mode update failed for {location_id}: {errors[0] if errors else cloud_err}")
         else:
             # Neviweb updated all devices in this location natively; refresh attributes for this location
             updated_devices.extend(thermostats)
@@ -5637,7 +6881,6 @@ async def api_locations_set_mode(location_id: str, req: Request):
                 continue
             try:
                 if mode == "away":
-                    # Snapshot current Daikin state before applying Away
                     saved_daikin[did] = {
                         "mode": int(d.get("mode") if d.get("mode") is not None else 3),
                         "heat_setpoint_c": float(d.get("heat_setpoint_c") or 20.0),
@@ -5653,7 +6896,6 @@ async def api_locations_set_mode(location_id: str, req: Request):
                     )
                     updated_devices.append(d)
                 else:
-                    # Restore Home mode on Daikin: turns off native leaf/away or restores schedule
                     prev = saved_daikin.get(did) or {}
                     await state.daikin.set_away(
                         device_id=did,
@@ -5678,11 +6920,49 @@ async def api_locations_set_mode(location_id: str, req: Request):
         "ok": True,
         "system": system,
         "mode": mode,
+        "neviweb_synced": neviweb_synced,
         "location": updated_loc,
         "locations": locations.list_locations(),
         "updated_count": len(updated_devices),
         "errors": errors,
     }
+
+
+@app.post("/api/locations/{location_id}/mode")
+async def api_locations_set_mode(location_id: str, req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        raise HTTPException(400, "invalid JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "expected JSON object")
+    mode = (body.get("mode") or "").strip().lower()
+    if mode not in ("home", "away"):
+        raise HTTPException(400, "mode must be 'home' or 'away'")
+
+    # 'system' can be 'sinope' (default), 'daikin', or 'both'
+    system = (body.get("system") or "sinope").strip().lower()
+    if system not in ("sinope", "daikin", "both"):
+        raise HTTPException(400, "system must be 'sinope', 'daikin', or 'both'")
+
+    loc = locations.get_location(location_id)
+    if not loc:
+        raise HTTPException(404, f"Location '{location_id}' not found")
+
+    away_sp = body.get("away_setpoint_c")
+    if away_sp is not None:
+        try:
+            away_sp = max(5.0, min(30.0, round(float(away_sp) * 2.0) / 2.0))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "invalid away_setpoint_c")
+
+    return await _apply_location_occupancy_mode(
+        location_id,
+        mode,
+        system=system,
+        away_setpoint_c=away_sp,
+        strict_cloud=False,
+    )
 
 
 @app.get("/api/sinope/credentials")
@@ -5751,6 +7031,7 @@ async def api_sinope_set_setpoint(device_id: str, req: Request):
             sinope_st = json.dumps({
                 "duty_pct": heat_pct,
                 "setpoint_c": setpoint,
+                "setpoint_mode": dev.get("setpoint_mode"),
                 "load_watt": load_w,
                 "room_temp_c": temp_c,
             })
@@ -5767,6 +7048,49 @@ async def api_sinope_set_setpoint(device_id: str, req: Request):
         return res
     except Exception as e:
         log.warning("Failed to update Sinopé setpoint for %s: %s", device_id, e)
+        raise HTTPException(400, str(e))
+
+
+@app.put("/api/sinope/device/{device_id}/mode")
+@app.post("/api/sinope/device/{device_id}/mode")
+async def api_sinope_set_mode(device_id: str, req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        raise HTTPException(400, "invalid JSON")
+    if not isinstance(body, dict) or "mode" not in body:
+        raise HTTPException(400, "mode required ('auto' or 'manual')")
+    mode = str(body["mode"]).strip().lower()
+    try:
+        res = await state.sinope.set_thermostat_mode(device_id, mode)
+        dev = res.get("device")
+        if dev:
+            now = time.time()
+            power_w = dev.get("power_w") or 0.0
+            temp_c = dev.get("room_temp_c")
+            heat_pct = dev.get("heat_level_pct")
+            setpoint = dev.get("setpoint_c")
+            load_w = dev.get("load_watt")
+            sinope_st = json.dumps({
+                "duty_pct": heat_pct,
+                "setpoint_c": setpoint,
+                "setpoint_mode": dev.get("setpoint_mode"),
+                "load_watt": load_w,
+                "room_temp_c": temp_c,
+            })
+            state.energy.record_thermostat(
+                device_sn=dev["device_sn"],
+                ts=now,
+                power_w=power_w,
+                temp_c=temp_c,
+                outdoor_temp_c=setpoint,
+                equipment_status=heat_pct,
+                state_json=sinope_st,
+            )
+        await broadcast_status("telemetry")
+        return res
+    except Exception as e:
+        log.warning("Failed to update Sinopé thermostat mode for %s: %s", device_id, e)
         raise HTTPException(400, str(e))
 
 
@@ -5788,6 +7112,60 @@ async def api_sinope_control_device(device_id: str, req: Request):
         raise HTTPException(400, str(e))
 
 
+@app.put("/api/sinope/device/{device_id}/valve")
+@app.post("/api/sinope/device/{device_id}/valve")
+async def api_sinope_valve_device(device_id: str, req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        raise HTTPException(400, "invalid JSON")
+    if not isinstance(body, dict) or "is_closed" not in body:
+        raise HTTPException(400, "is_closed (bool) required")
+    try:
+        res = await state.sinope.set_valve_state(device_id, bool(body["is_closed"]))
+        await broadcast_status("telemetry")
+        return res
+    except Exception as e:
+        log.warning("Failed to set Sinopé valve %s: %s", device_id, e)
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/sinope/alert/acknowledge")
+async def api_sinope_acknowledge_alert(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        raise HTTPException(400, "invalid JSON")
+    device_id = body.get("device_id")
+    if not device_id:
+        raise HTTPException(400, "device_id is required")
+    disconnect_date = body.get("disconnect_date")
+    state.sinope.acknowledge_alert(device_id, disconnect_date)
+    await broadcast_status("telemetry")
+    return {"ok": True, "device_id": str(device_id)}
+
+
+@app.get("/api/sinope/custom-devices")
+async def api_sinope_get_custom_devices():
+    """Return all custom Sinopé device overrides (icons, load_types)."""
+    return state.sinope.get_custom_device_configs()
+
+
+@app.post("/api/sinope/device/{device_id}/custom")
+@app.put("/api/sinope/device/{device_id}/custom")
+async def api_sinope_set_custom_device(device_id: str, req: Request):
+    """Set custom icon, load type, or alias for a Sinopé device."""
+    try:
+        body = await req.json()
+    except Exception:
+        raise HTTPException(400, "invalid JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "body must be a JSON object")
+    cfg = state.sinope.set_custom_device_config(device_id, body)
+    await broadcast_status("telemetry")
+    return {"ok": True, "device_id": str(device_id), "config": cfg}
+
+
 @app.post("/api/sinope/poll")
 async def api_sinope_poll():
     devs = await state.sinope.poll_all_devices(force=True)
@@ -5802,12 +7180,13 @@ async def api_sinope_poll():
                 device_type=d.get("device_type", "load"),
                 location_id=d.get("location_id"),
             )
-            if d.get("is_water_heater"):
+            if d.get("is_water_heater") or d.get("device_type") == "controller":
                 water_t = d.get("water_temperature_c")
+                pwr_w = d.get("power_w") or 0.0
                 state.energy.record_load(
                     device_sn=d["device_sn"],
                     ts=now,
-                    power_w=0.0,
+                    power_w=pwr_w,
                     temp_c=water_t,
                 )
                 asyncio.create_task(sync_water_heater_consumption(d))
@@ -5848,7 +7227,7 @@ async def api_sinope_sync_consumption(device_sn: str | None = None):
     devs = state.sinope.get_cached_devices()
     synced = []
     for d in devs:
-        if d.get("is_water_heater"):
+        if d.get("is_water_heater") or d.get("device_type") == "controller":
             if device_sn and d.get("device_sn") != device_sn:
                 continue
             await sync_water_heater_consumption(d, initial=True)
@@ -5885,6 +7264,8 @@ def api_sinope_device_history(device_sn: str, hours: int = 24):
                 "ts": r["ts"],
                 "power_w": r.get("output_w", 0),
                 "energy_wh": r.get("output_wh", 0),
+                "metered_w": r.get("metered_w", 0),
+                "metered_wh": r.get("metered_wh", 0),
                 "temp_c": r.get("battery_temp_c"),
                 "outdoor_temp_c": r.get("outdoor_temp_c"),
                 "equipment_status": r.get("equipment_status"),
@@ -5987,25 +7368,22 @@ async def api_daikin_poll():
     if devs:
         now = time.time()
         for d in devs:
-            state.energy.upsert_device(
-                device_sn=d["device_sn"],
-                name=d["name"],
-                model_name=d.get("model"),
-                brand="daikin",
-                device_type="thermostat",
-                location_id=d.get("location_id"),
+            _record_daikin_device_sample(d, now)
+            loc_id = d.get("location_id")
+            if loc_id and d.get("geofencing_away") is not None:
+                d_mode = "away" if d["geofencing_away"] else "home"
+                locations.sync_daikin_location_mode(loc_id, d_mode)
+        try:
+            await daikin_rules.check_and_execute_rules(
+                state.daikin,
+                airthings_devices=state.airthings.get_cached_devices(),
+                hilo_challenges=state.hilo.get_cached_challenges(),
             )
-            power_w = d.get("power_w") or 0.0
-            state.energy.record_thermostat(
-                device_sn=d["device_sn"],
-                ts=now,
-                power_w=power_w,
-                temp_c=d.get("temp_indoor_c"),
-                outdoor_temp_c=d.get("temp_outdoor_c"),
-                equipment_status=d.get("equipment_status"),
-            )
+        except Exception as re:
+            log.warning("daikin_rules check failed on manual poll: %s", re)
+        await _evaluate_automations_now()
         await broadcast_status("telemetry")
-    return {"devices": _enrich_daikin_fan_runtime(devs)}
+    return {"devices": _enrich_daikin_fan_runtime(state.daikin.get_cached_devices())}
 
 
 @app.put("/api/daikin/device/{device_id}/msp")
@@ -6063,17 +7441,101 @@ async def api_daikin_set_fan(device_id: str, req: Request):
         raise HTTPException(400, "expected JSON object")
     circulate = body.get("fan_circulate", 0)
     speed = body.get("fan_circulate_speed", 0)
+    duration = body.get("fan_circulate_duration")
+    duration_min = body.get("fan_circulate_duration_min")
+    start_time = body.get("fan_circulate_start")
+    stop_time = body.get("fan_circulate_stop")
     try:
         state.daikin.cancel_air_clean(device_id)
         res = await state.daikin.set_fan(
             device_id=device_id,
             fan_circulate=int(circulate),
             fan_circulate_speed=int(speed),
+            fan_circulate_duration=int(duration) if duration is not None else None,
+            fan_circulate_duration_min=int(duration_min) if duration_min is not None else None,
+            fan_circulate_start=start_time,
+            fan_circulate_stop=stop_time,
         )
         await broadcast_status("telemetry")
         return res
     except Exception as e:
         log.warning("Failed to update Daikin fan: %s", e)
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/daikin/rules")
+def api_daikin_get_all_rules():
+    return daikin_rules.load_all()
+
+
+@app.get("/api/daikin/device/{device_id}/rules")
+def api_daikin_get_device_rules(device_id: str):
+    clean_id = str(device_id).strip().removeprefix("daikin_")
+    return daikin_rules.get_rules(clean_id)
+
+
+@app.put("/api/daikin/device/{device_id}/rules")
+async def api_daikin_set_device_rules(device_id: str, req: Request):
+    clean_id = str(device_id).strip().removeprefix("daikin_")
+    try:
+        body = await req.json()
+    except Exception:
+        raise HTTPException(400, "invalid JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "expected JSON object")
+    try:
+        saved = daikin_rules.set_rules(clean_id, body)
+        dev = next(
+            (d for d in state.daikin.get_cached_devices() if str(d.get("id")) == clean_id),
+            None,
+        )
+        eval_res = None
+        if dev and saved.get("rules_enabled"):
+            eval_res = await daikin_rules.evaluate_device_rules(
+                state.daikin,
+                dev,
+                airthings_devices=state.airthings.get_cached_devices(),
+                hilo_challenges=state.hilo.get_cached_challenges(),
+            )
+            saved = daikin_rules.get_rules(clean_id)
+        await broadcast_status("telemetry")
+        return {**saved, "evaluation": eval_res}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        log.warning("Failed saving Daikin rules for %s: %s", clean_id, e)
+        raise HTTPException(500, f"failed to save Daikin rules: {e}")
+
+
+@app.post("/api/daikin/device/{device_id}/rules/evaluate")
+async def api_daikin_evaluate_device_rules(device_id: str, req: Request):
+    clean_id = str(device_id).strip().removeprefix("daikin_")
+    force_apply = False
+    if req.headers.get("content-length") and int(req.headers.get("content-length")) > 0:
+        try:
+            body = await req.json()
+            if isinstance(body, dict):
+                force_apply = bool(body.get("force", False))
+        except Exception:
+            pass
+    dev = next(
+        (d for d in state.daikin.get_cached_devices() if str(d.get("id")) == clean_id),
+        None,
+    )
+    if not dev:
+        raise HTTPException(404, "Daikin device not found in cache")
+    try:
+        res = await daikin_rules.evaluate_device_rules(
+            state.daikin,
+            dev,
+            force_apply=force_apply,
+            airthings_devices=state.airthings.get_cached_devices(),
+            hilo_challenges=state.hilo.get_cached_challenges(),
+        )
+        await broadcast_status("telemetry")
+        return res
+    except Exception as e:
+        log.warning("Failed evaluating Daikin rules for %s: %s", clean_id, e)
         raise HTTPException(400, str(e))
 
 
@@ -6134,24 +7596,58 @@ async def api_daikin_stop_air_clean(device_id: str):
 
 @app.get("/api/daikin/history/device")
 def api_daikin_device_history(device_sn: str, hours: int = 24):
-    hours = max(1, min(hours, 24 * 30))
+    clean_sn = str(device_sn or "").strip()
+    if clean_sn and not clean_sn.startswith("daikin_"):
+        clean_sn = f"daikin_{clean_sn}"
+    hours = max(1, min(int(hours or 24), 24 * 90))
     bucket_s = max(60, (hours * 3600) // 120)
-    rows = state.energy.history(device_sn, hours=hours, bucket_s=bucket_s)
+    rows = state.energy.daikin_history(clean_sn, hours=hours, bucket_s=bucket_s)
+
+    # Also return co-located Airthings indoor humidity history if available at the same residence
+    loc_id = None
+    clean_id = clean_sn.removeprefix("daikin_")
+    for d in state.daikin.get_cached_devices():
+        if str(d.get("id")) == clean_id or d.get("device_sn") == clean_sn:
+            loc_id = str(d.get("location_id") or "").strip().lower()
+            break
+    if not loc_id:
+        for d in state.energy.list_devices():
+            if d.get("device_sn") == clean_sn and d.get("location_id"):
+                loc_id = str(d["location_id"]).strip().lower()
+                break
+
+    airthings_humidity = []
+    if loc_id:
+        at_devs = [
+            d for d in state.energy.list_devices(loc_id)
+            if str(d.get("brand") or "").lower() == "airthings"
+            or str(d.get("device_sn") or "").startswith("airthings_")
+        ]
+        for atd in at_devs:
+            at_sn = atd["device_sn"]
+            at_pts = state.energy.airthings_history(at_sn, hours=hours, step_s=bucket_s)
+            hum_pts = [
+                {
+                    "ts": p["ts"],
+                    "humidity_pct": p["humidity_pct"],
+                    "temp_c": p.get("temp_c"),
+                }
+                for p in at_pts
+                if p.get("humidity_pct") is not None
+            ]
+            if hum_pts:
+                airthings_humidity.append({
+                    "device_sn": at_sn,
+                    "name": atd.get("name") or "Airthings",
+                    "history": hum_pts,
+                })
+
     return {
-        "device_sn": device_sn,
+        "device_sn": clean_sn,
         "hours": hours,
         "bucket_s": bucket_s,
-        "history": [
-            {
-                "ts": r["ts"],
-                "power_w": r.get("output_w", 0),
-                "energy_wh": r.get("output_wh", 0),
-                "temp_c": r.get("battery_temp_c"),
-                "outdoor_temp_c": r.get("outdoor_temp_c"),
-                "equipment_status": r.get("equipment_status"),
-            }
-            for r in rows
-        ],
+        "history": rows,
+        "airthings_humidity": airthings_humidity,
     }
 
 
@@ -6276,6 +7772,30 @@ async def api_hilo_poll(location_id: str | None = None):
                     power_w=d.get("power_w", 0.0),
                     temp_c=d.get("temp_c"),
                 )
+    if daikin_creds.has_credentials():
+        try:
+            await daikin_rules.check_and_execute_rules(
+                state.daikin,
+                airthings_devices=state.airthings.get_cached_devices(),
+                hilo_challenges=challenges or state.hilo.get_cached_challenges(),
+            )
+        except Exception as e:
+            log.warning("daikin_rules check on hilo poll failed: %s", e)
+    try:
+        tz_off = int(device_location.get_tz_offset() or 0)
+        soc_by_sn, online_by_sn, active_sn = _build_automation_soc_maps()
+        await state.automation.evaluate(
+            soc_by_sn,
+            active_sn=active_sn,
+            tz_offset=tz_off,
+            online_by_sn=online_by_sn,
+            airthings_devices=state.airthings.get_cached_devices(),
+            hilo_challenges=challenges or state.hilo.get_cached_challenges(),
+            outdoor_temps=_build_outdoor_temps_map(),
+        )
+    except Exception as e:
+        log.warning("automation evaluate on hilo poll failed: %s", e)
+    if meters or devices or challenges:
         await broadcast_status("telemetry")
     return {
         "meters": _enrich_hilo_meters(meters),
@@ -6818,6 +8338,195 @@ def api_tesla_device_history(device_sn: str = "tesla_twc_maison", hours: int = 2
             }
             for r in rows
         ],
+    }
+
+
+# ---------- Airthings Radon & Indoor Air Quality Routes ----------
+@app.get("/api/airthings/credentials")
+def api_airthings_creds_get():
+    all_creds = airthings_creds.load_all()
+    configured = list(all_creds.keys())
+    locations_status = {}
+    for loc in locations.list_locations():
+        loc_id = loc.get("id")
+        if loc_id:
+            c = all_creds.get(loc_id.lower())
+            cid = c.get("client_id") if c else ""
+            csec = c.get("client_secret") if c else ""
+            masked_secret = f"...{csec[-6:]}" if len(csec) >= 6 else ("configured" if csec else None)
+            locations_status[loc_id] = {
+                "saved": bool(c),
+                "client_id": cid or None,
+                "masked_secret": masked_secret,
+                "email": c.get("email") if c else None,
+            }
+    return {
+        "saved": len(all_creds) > 0,
+        "configured": configured,
+        "locations": locations_status,
+        "last_poll_ts": state.airthings.last_poll_ts,
+        "last_error": state.airthings.last_error,
+    }
+
+
+@app.post("/api/airthings/credentials")
+async def api_airthings_creds_save(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        raise HTTPException(400, "invalid JSON")
+    body = body or {}
+    location_id = (body.get("location_id") or "maison").strip().lower()
+    client_id = (body.get("client_id") or "").strip()
+    client_secret = (body.get("client_secret") or "").strip()
+    email = (body.get("email") or "").strip()
+
+    # Allow keeping existing secret if user only edits client_id or email
+    if not client_secret:
+        existing = airthings_creds.load(location_id)
+        if existing and existing.get("client_secret"):
+            client_secret = existing["client_secret"]
+    if not client_id:
+        existing = airthings_creds.load(location_id)
+        if existing and existing.get("client_id"):
+            client_id = existing["client_id"]
+
+    if not client_id or not client_secret:
+        raise HTTPException(400, "Client ID et Client Secret Airthings requis")
+
+    log.info("Testing Airthings credentials for location %s (client_id=%s...)", location_id, client_id[:8] if client_id else "")
+    ok_test, msg, dev_count = await state.airthings.test_credentials(client_id, client_secret)
+    if not ok_test:
+        log.warning("Airthings test_credentials failed for %s: %s", location_id, msg)
+        raise HTTPException(400, msg)
+
+    ok_save = airthings_creds.save(location_id, client_id, client_secret, email=email)
+    if not ok_save:
+        raise HTTPException(500, "Échec de l'enregistrement des identifiants Airthings")
+
+    devs = await state.airthings.poll_all_locations()
+    now = time.time()
+    for d in devs:
+        state.energy.upsert_device(
+            device_sn=d["device_sn"],
+            name=d.get("name"),
+            model_name=d.get("model") or d.get("device_type"),
+            brand="airthings",
+            device_type="iaq_sensor",
+            location_id=d.get("location_id"),
+        )
+        state.energy.record_airthings_sensor(d["device_sn"], now, d)
+    await broadcast_status("telemetry")
+
+    return {
+        "ok": True,
+        "location_id": location_id,
+        "message": msg,
+        "device_count": dev_count,
+        "devices": devs,
+    }
+
+
+@app.delete("/api/airthings/credentials")
+async def api_airthings_creds_delete(location_id: str | None = None):
+    airthings_creds.clear(location_id)
+    if not airthings_creds.has_credentials():
+        state.airthings._devices_by_id.clear()
+        state.airthings._tokens.clear()
+    await broadcast_status("telemetry")
+    return {"ok": True}
+
+
+@app.get("/api/airthings/devices")
+async def api_airthings_devices(location_id: str | None = None):
+    devs = state.airthings.get_cached_devices(location_id)
+    if not devs and airthings_creds.has_credentials():
+        try:
+            await state.airthings.poll_all_locations()
+            devs = state.airthings.get_cached_devices(location_id)
+        except Exception as e:
+            log.warning("api_airthings_devices fallback poll failed: %s", e)
+    return {
+        "devices": devs,
+        "count": len(devs),
+        "last_poll_ts": state.airthings.last_poll_ts,
+        "last_error": state.airthings.last_error,
+    }
+
+
+@app.post("/api/airthings/poll")
+async def api_airthings_poll():
+    if not airthings_creds.has_credentials():
+        raise HTTPException(400, "Aucun compte Airthings configuré")
+    devs = await state.airthings.poll_all_locations()
+    now = time.time()
+    for d in devs:
+        state.energy.upsert_device(
+            device_sn=d["device_sn"],
+            name=d.get("name"),
+            model_name=d.get("model") or d.get("device_type"),
+            brand="airthings",
+            device_type="iaq_sensor",
+            location_id=d.get("location_id"),
+        )
+        state.energy.record_airthings_sensor(d["device_sn"], now, d)
+    if daikin_creds.has_credentials():
+        try:
+            await daikin_rules.check_and_execute_rules(
+                state.daikin,
+                airthings_devices=devs,
+                hilo_challenges=state.hilo.get_cached_challenges(),
+            )
+        except Exception as e:
+            log.warning("daikin_rules check on airthings poll failed: %s", e)
+    try:
+        tz_off = int(device_location.get_tz_offset() or 0)
+        soc_by_sn, online_by_sn, active_sn = _build_automation_soc_maps()
+        await state.automation.evaluate(
+            soc_by_sn,
+            active_sn=active_sn,
+            tz_offset=tz_off,
+            online_by_sn=online_by_sn,
+            airthings_devices=devs,
+            hilo_challenges=state.hilo.get_cached_challenges(),
+            outdoor_temps=_build_outdoor_temps_map(),
+        )
+    except Exception as e:
+        log.warning("automation evaluate on airthings poll failed: %s", e)
+    await broadcast_status("telemetry")
+    return {"ok": True, "devices": devs, "count": len(devs)}
+
+
+@app.post("/api/airthings/device/{device_id}/location")
+async def api_airthings_set_device_location(device_id: str, req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        raise HTTPException(400, "invalid JSON")
+    loc_id = str((body or {}).get("location_id") or "maison").strip().lower()
+    if loc_id not in ("maison", "chalet"):
+        raise HTTPException(400, "location_id must be 'maison' or 'chalet'")
+    updated = state.airthings.set_device_location(device_id, loc_id)
+    if not updated:
+        raise HTTPException(404, "Airthings device not found")
+    await broadcast_status("telemetry")
+    return {"ok": True, "device": updated}
+
+
+@app.get("/api/airthings/history/device")
+def api_airthings_device_history(device_sn: str, hours: int = 24):
+    clean_sn = str(device_sn or "").strip()
+    if not clean_sn:
+        raise HTTPException(400, "device_sn required")
+    if not clean_sn.startswith("airthings_"):
+        clean_sn = f"airthings_{clean_sn}"
+    hours = max(1, min(int(hours or 24), 24 * 90))
+    pts = state.energy.airthings_history(clean_sn, hours=hours)
+    return {
+        "device_sn": clean_sn,
+        "hours": hours,
+        "history": pts,
+        "samples": pts,
     }
 
 
@@ -7448,6 +9157,813 @@ def api_kasa_device_history(device_sn: str, hours: int = 24):
     }
 
 
+# ---- Belkin WeMo smart plugs (local UPnP/SOAP, zero cloud) ----
+@app.get("/api/wemo/devices")
+async def api_wemo_devices():
+    """Run live SSDP discovery on the LAN for Belkin WeMo plugs."""
+    try:
+        return {"devices": await wemo_client.discover(timeout=3.5)}
+    except wemo_client.WemoError as e:
+        raise HTTPException(500, str(e)) from e
+
+
+@app.post("/api/wemo/test")
+async def api_wemo_test(body: dict):
+    """Toggle a WeMo plug by IP to verify local control."""
+    host = (body or {}).get("host")
+    on = bool((body or {}).get("on"))
+    port = (body or {}).get("port")
+    if not host:
+        raise HTTPException(400, "host required")
+    try:
+        result = await wemo_client.set_state(str(host), on, port=int(port) if port else None)
+    except wemo_client.WemoError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True, **result}
+
+
+@app.get("/api/wemo/status")
+async def api_wemo_status(host: str, port: int | None = None):
+    """Read current on/off state and metadata from a single WeMo plug."""
+    try:
+        return {"ok": True, **(await wemo_client.status(host, port=port))}
+    except wemo_client.WemoError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/wemo/saved")
+async def api_wemo_saved_list(
+    refresh: bool = False,
+    jackery_sn: str | None = None,
+    location_id: str | None = None,
+):
+    devices = state.wemo.list_devices(jackery_device_sn=jackery_sn)
+    if location_id and location_id.lower() != "all":
+        devices = [
+            d for d in devices
+            if (d.get("location_id") or "maison").lower() == location_id.lower()
+        ]
+    if not refresh or not devices:
+        return {"devices": [_enrich_wemo_for_ui(d) for d in devices]}
+
+    async def _probe(d):
+        try:
+            info = await wemo_client.status(d["host"], port=d.get("port"))
+            await _wemo_update_probe_and_notify(
+                d["host"],
+                success=True,
+                is_on=info.get("is_on"),
+                model=info.get("model"),
+                alias=info.get("alias"),
+                power_w=info.get("power_w"),
+                type_=info.get("type"),
+                mac=info.get("mac"),
+                port=info.get("port"),
+                serial=info.get("serial"),
+                firmware=info.get("firmware"),
+            )
+        except Exception as e:
+            await _wemo_update_probe_and_notify(
+                d["host"], success=False, error=str(e),
+            )
+        return _enrich_wemo_for_ui(state.wemo.get(d["host"]) or d)
+
+    enriched = await asyncio.gather(*[_probe(d) for d in devices])
+    return {"devices": list(enriched)}
+
+
+@app.get("/api/wemo/health")
+def api_wemo_health():
+    return {
+        "offline_count": state.wemo.offline_count(),
+        "device_count": len(state.wemo.list_devices()),
+    }
+
+
+@app.post("/api/wemo/saved")
+async def api_wemo_saved_upsert(body: dict):
+    """Add or update a saved WeMo plug. Probes the plug over UPnP first."""
+    host_raw = ((body or {}).get("host") or "").strip()
+    requested_alias = ((body or {}).get("alias") or "").strip()
+    if not host_raw:
+        raise HTTPException(400, "host required")
+    port_raw = (body or {}).get("port")
+    try:
+        clean_host, parsed_port = wemo_client.parse_host_port(
+            host_raw, int(port_raw) if port_raw else None,
+        )
+        info = await wemo_client.status(clean_host, port=parsed_port)
+    except (wemo_client.WemoError, ValueError) as e:
+        raise HTTPException(400, str(e)) from e
+
+    j_sn = body.get("jackery_device_sn", None) if isinstance(body, dict) else None
+    loc_id = body.get("location_id", None) if isinstance(body, dict) else None
+    est_raw = body.get("estimated_watts", None) if isinstance(body, dict) else None
+    sync_device = bool((body or {}).get("sync_device", True))
+    clear_est = False
+    est_val: float | None = None
+    if isinstance(body, dict) and "estimated_watts" in body:
+        if est_raw is None or str(est_raw).strip() == "":
+            clear_est = True
+        else:
+            try:
+                est_val = max(0.0, float(est_raw))
+            except (TypeError, ValueError) as e:
+                raise HTTPException(400, "estimated_watts must be a number") from e
+
+    synced_to_device = False
+    sync_warning: str | None = None
+    target_host = info.get("host") or clean_host
+    target_port = info.get("port") or parsed_port
+    if requested_alias and sync_device and requested_alias != (info.get("alias") or ""):
+        try:
+            wemo_client._validate_friendly_name(requested_alias)
+        except wemo_client.WemoConfigError as e:
+            raise HTTPException(400, str(e)) from e
+        try:
+            info = await wemo_client.rename(target_host, requested_alias, port=target_port)
+            synced_to_device = True
+        except wemo_client.WemoConfigError as e:
+            raise HTTPException(400, str(e)) from e
+        except wemo_client.WemoError as e:
+            sync_warning = str(e)
+            log.warning("WeMo hardware rename failed for %s: %s", target_host, e)
+
+    saved = state.wemo.upsert(
+        host=info.get("host") or clean_host,
+        port=info.get("port") or parsed_port or 49153,
+        alias=requested_alias or info.get("alias") or "",
+        model=info.get("model"),
+        type_=info.get("type"),
+        mac=info.get("mac"),
+        serial=info.get("serial"),
+        firmware=info.get("firmware"),
+        mark_tested=True,
+        jackery_device_sn=j_sn,
+        location_id=loc_id,
+        estimated_watts=est_val,
+        clear_estimated_watts=clear_est,
+    )
+    state.wemo.update_probe(
+        saved["host"],
+        success=True,
+        is_on=info.get("is_on"),
+        model=info.get("model"),
+        alias=info.get("alias"),
+        power_w=info.get("power_w"),
+        type_=info.get("type"),
+        mac=info.get("mac"),
+        port=info.get("port"),
+        serial=info.get("serial"),
+        firmware=info.get("firmware"),
+    )
+    final_dev = state.wemo.get(saved["host"]) or saved
+    _sync_wemo_alias_references(final_dev, final_dev.get("alias") or final_dev["host"])
+    _record_wemo_energy(final_dev, info)
+    await broadcast({"type": "wemo_updated", "data": {"host": final_dev["host"]}})
+    return {
+        "ok": True,
+        "synced_to_device": synced_to_device,
+        "sync_warning": sync_warning,
+        "device": _enrich_wemo_for_ui(final_dev),
+    }
+
+
+@app.delete("/api/wemo/saved/{host:path}")
+async def api_wemo_saved_delete(host: str):
+    deleted = state.wemo.delete(host)
+    in_use = [r for r in state.automation.list_rules() if r.get("wemo_host") == host]
+    if deleted:
+        await broadcast({"type": "wemo_updated", "data": {"host": host}})
+    return {
+        "ok": True,
+        "deleted": deleted,
+        "rules_referencing": [r["id"] for r in in_use],
+    }
+
+
+@app.post("/api/wemo/poll")
+async def api_wemo_poll(location_id: str | None = None):
+    """Run SSDP discovery on the LAN, auto-enroll newly found WeMo plugs,
+    reconcile DHCP IP changes, probe saved offline/unseen plugs, and record
+    1-minute SQLite samples."""
+    try:
+        discovered = await wemo_client.discover(timeout=3.5)
+    except Exception as e:
+        log.warning("api_wemo_poll discover failed: %s", e)
+        discovered = []
+
+    seen_hosts: set[str] = set()
+    for dev in discovered:
+        host = dev.get("host")
+        if not host:
+            continue
+        seen_hosts.add(host)
+        existing = state.wemo.get(host) or state.wemo.get_by_identity(
+            mac=dev.get("mac"), serial=dev.get("serial"),
+        )
+        if not existing:
+            state.wemo.upsert(
+                host=host,
+                port=dev.get("port"),
+                alias=dev.get("alias") or host,
+                model=dev.get("model"),
+                type_=dev.get("type"),
+                mac=dev.get("mac"),
+                serial=dev.get("serial"),
+                firmware=dev.get("firmware"),
+                mark_tested=True,
+                location_id="maison",
+            )
+        else:
+            # Update host/port if DHCP shifted IP for the same MAC/serial.
+            old_host = existing.get("host")
+            if old_host and old_host != host:
+                seen_hosts.add(old_host)
+                log.info("WeMo %s DHCP IP updated: %s -> %s",
+                         existing.get("alias") or dev.get("mac"), old_host, host)
+                existing["host"] = host
+            state.wemo.update_probe(
+                host,
+                success=True,
+                is_on=dev.get("is_on"),
+                model=dev.get("model"),
+                alias=dev.get("alias"),
+                power_w=dev.get("power_w"),
+                type_=dev.get("type"),
+                mac=dev.get("mac"),
+                port=dev.get("port"),
+                serial=dev.get("serial"),
+                firmware=dev.get("firmware"),
+            )
+        if not existing:
+            state.wemo.update_probe(
+                host,
+                success=True,
+                is_on=dev.get("is_on"),
+                model=dev.get("model"),
+                alias=dev.get("alias"),
+                power_w=dev.get("power_w"),
+                type_=dev.get("type"),
+                mac=dev.get("mac"),
+                port=dev.get("port"),
+                serial=dev.get("serial"),
+                firmware=dev.get("firmware"),
+            )
+        saved_d = state.wemo.get(host) or dev
+        _record_wemo_energy(saved_d, dev)
+
+    for d in state.wemo.list_devices():
+        host = d.get("host")
+        if host and host not in seen_hosts:
+            try:
+                info = await wemo_client.status(host, port=d.get("port"))
+                await _wemo_update_probe_and_notify(
+                    host,
+                    success=True,
+                    is_on=info.get("is_on"),
+                    model=info.get("model"),
+                    alias=info.get("alias"),
+                    power_w=info.get("power_w"),
+                    type_=info.get("type"),
+                    mac=info.get("mac"),
+                    port=info.get("port"),
+                    serial=info.get("serial"),
+                    firmware=info.get("firmware"),
+                )
+                saved_d = state.wemo.get(host) or d
+                _record_wemo_energy(saved_d, info)
+            except Exception as e:
+                await _wemo_update_probe_and_notify(host, success=False, error=str(e))
+
+    all_devs = state.wemo.list_devices()
+    if location_id and location_id.lower() != "all":
+        all_devs = [
+            d for d in all_devs
+            if (d.get("location_id") or "maison").lower() == location_id.lower()
+        ]
+    enriched = [_enrich_wemo_for_ui(d) for d in all_devs]
+    await broadcast({
+        "type": "wemo_updated",
+        "data": {"devices": [_enrich_wemo_for_ui(d) for d in state.wemo.list_devices()]},
+    })
+    return {"ok": True, "devices": enriched}
+
+
+@app.post("/api/wemo/device/{host:path}/toggle")
+async def api_wemo_device_toggle(host: str, body: dict | None = None):
+    """Toggle a WeMo smart plug On or Off over local UPnP/SOAP."""
+    existing = state.wemo.get(host)
+    if body is not None and "on" in body:
+        target_on = bool(body["on"])
+    else:
+        current_on = bool(existing.get("last_known_is_on")) if existing else False
+        target_on = not current_on
+
+    port = existing.get("port") if existing else None
+    try:
+        result = await wemo_client.set_state(host, target_on, port=port)
+    except wemo_client.WemoError as e:
+        raise HTTPException(400, str(e)) from e
+
+    if not existing:
+        state.wemo.upsert(
+            host=result.get("host") or host,
+            port=result.get("port") or 49153,
+            alias=result.get("alias") or host,
+            model=result.get("model"),
+            type_=result.get("type"),
+            mac=result.get("mac"),
+            serial=result.get("serial"),
+            firmware=result.get("firmware"),
+            mark_tested=True,
+        )
+
+    await _wemo_update_probe_and_notify(
+        host,
+        success=True,
+        is_on=result.get("is_on"),
+        model=result.get("model"),
+        alias=result.get("alias"),
+        power_w=result.get("power_w"),
+        type_=result.get("type"),
+        mac=result.get("mac"),
+        port=result.get("port"),
+        serial=result.get("serial"),
+        firmware=result.get("firmware"),
+    )
+
+    saved_d = state.wemo.get(host) or result
+    _record_wemo_energy(saved_d, result)
+    updated = state.wemo.get(host) or result
+    return {"ok": True, "device": _enrich_wemo_for_ui(updated)}
+
+
+@app.post("/api/wemo/device/{host:path}/rename")
+async def api_wemo_device_rename(host: str, body: dict):
+    """Rename a WeMo smart plug on the hardware (UPnP ChangeFriendlyName) and across Vigie."""
+    payload = body or {}
+    if "name" in payload and payload.get("name") is not None:
+        raw_name = str(payload.get("name"))
+    elif "alias" in payload and payload.get("alias") is not None:
+        raw_name = str(payload.get("alias"))
+    else:
+        raw_name = ""
+    try:
+        clean_name = wemo_client._validate_friendly_name(raw_name)
+    except wemo_client.WemoConfigError as e:
+        raise HTTPException(400, str(e)) from e
+
+    sync_device = bool(payload.get("sync_device", True))
+    existing = state.wemo.get(host)
+    port = existing.get("port") if existing else None
+
+    synced_to_device = False
+    sync_warning: str | None = None
+    hw_info: dict | None = None
+    if sync_device:
+        try:
+            hw_info = await wemo_client.rename(host, clean_name, port=port)
+            synced_to_device = True
+        except wemo_client.WemoConfigError as e:
+            raise HTTPException(400, str(e)) from e
+        except wemo_client.WemoError as e:
+            if not existing:
+                raise HTTPException(400, str(e)) from e
+            sync_warning = str(e)
+            log.warning("WeMo hardware rename failed for %s (saving locally): %s", host, e)
+
+    if existing:
+        saved = state.wemo.rename(host, clean_name) or existing
+        if hw_info is not None:
+            state.wemo.update_probe(
+                saved["host"],
+                success=True,
+                is_on=hw_info.get("is_on"),
+                model=hw_info.get("model"),
+                alias=clean_name,
+                power_w=hw_info.get("power_w"),
+                type_=hw_info.get("type"),
+                mac=hw_info.get("mac"),
+                port=hw_info.get("port"),
+                serial=hw_info.get("serial"),
+                firmware=hw_info.get("firmware"),
+            )
+            saved = state.wemo.get(saved["host"]) or saved
+            _record_wemo_energy(saved, hw_info)
+    elif hw_info is not None:
+        saved = state.wemo.upsert(
+            host=hw_info.get("host") or host,
+            port=hw_info.get("port") or 49153,
+            alias=clean_name,
+            model=hw_info.get("model"),
+            type_=hw_info.get("type"),
+            mac=hw_info.get("mac"),
+            serial=hw_info.get("serial"),
+            firmware=hw_info.get("firmware"),
+            mark_tested=True,
+        )
+        state.wemo.update_probe(
+            saved["host"],
+            success=True,
+            is_on=hw_info.get("is_on"),
+            model=hw_info.get("model"),
+            alias=clean_name,
+            power_w=hw_info.get("power_w"),
+            type_=hw_info.get("type"),
+            mac=hw_info.get("mac"),
+            port=hw_info.get("port"),
+            serial=hw_info.get("serial"),
+            firmware=hw_info.get("firmware"),
+        )
+        saved = state.wemo.get(saved["host"]) or saved
+        _record_wemo_energy(saved, hw_info)
+    else:
+        raise HTTPException(404, f"WeMo plug {host} not found")
+
+    _sync_wemo_alias_references(saved, clean_name)
+    await broadcast({"type": "wemo_updated", "data": {"host": saved["host"]}})
+    return {
+        "ok": True,
+        "synced_to_device": synced_to_device,
+        "sync_warning": sync_warning,
+        "device": _enrich_wemo_for_ui(saved),
+    }
+
+
+@app.get("/api/wemo/history/device")
+def api_wemo_device_history(device_sn: str, hours: int = 24):
+    """Query time-series sample history for a WeMo plug."""
+    hours = max(1, min(hours, 24 * 30))
+    bucket_s = max(60, (hours * 3600) // 120)
+
+    sn = device_sn
+    if not sn.startswith("wemo_"):
+        dev = state.wemo.get(device_sn)
+        if dev:
+            sn = _wemo_device_sn(dev)
+
+    rows = state.energy.history(sn, hours=hours, bucket_s=bucket_s) if getattr(state, "energy", None) else []
+    if not rows and getattr(state, "energy", None):
+        dev = state.wemo.get(device_sn) or next(
+            (d for d in state.wemo.list_devices() if _wemo_device_sn(d) == sn),
+            None,
+        )
+        if dev and dev.get("host"):
+            alt_sn = f"wemo_{dev['host'].replace('.', '_')}"
+            if alt_sn != sn:
+                rows = state.energy.history(alt_sn, hours=hours, bucket_s=bucket_s)
+                if rows:
+                    sn = alt_sn
+
+    return {
+        "device_sn": sn,
+        "hours": hours,
+        "bucket_s": bucket_s,
+        "history": [
+            {
+                "ts": r["ts"],
+                "power_w": r.get("output_w", 0),
+                "energy_wh": r.get("output_wh", 0),
+                "equipment_status": r.get("equipment_status"),
+                "state_json": r.get("state_json"),
+            }
+            for r in rows
+        ],
+    }
+
+
+# ---- Chamberlain / LiftMaster myQ garage doors (IMAP state + IFTTT close) ----
+@app.get("/api/myq/config")
+def api_myq_get_config():
+    cfg = myq_creds.get_public_config()
+    cfg["last_poll_ts"] = state.myq.last_poll_ts
+    cfg["last_poll_error"] = state.myq.last_poll_error
+    cfg["device_count"] = len(state.myq.list_devices())
+    return cfg
+
+
+@app.post("/api/myq/config")
+async def api_myq_save_config(body: dict):
+    ok = myq_creds.save_config(body or {})
+    if not ok:
+        raise HTTPException(500, "Échec de l'enregistrement de la configuration myQ.")
+    cfg = myq_creds.load_config()
+    resolved = myq_creds.resolve_imap_credentials(cfg)
+    poll_res = None
+    if resolved.get("ready"):
+        try:
+            poll_res = await myq_client.poll_imap_events(state.myq, cfg)
+            for d in state.myq.list_devices():
+                _record_myq_energy(d)
+        except Exception as e:
+            log.info("Initial myQ IMAP poll after config save failed: %s", e)
+    await broadcast({
+        "type": "myq_updated",
+        "data": {"devices": [_enrich_myq_for_ui(d) for d in state.myq.list_devices()]},
+    })
+    pub = myq_creds.get_public_config()
+    pub["last_poll_ts"] = state.myq.last_poll_ts
+    pub["last_poll_error"] = state.myq.last_poll_error
+    pub["poll_result"] = poll_res
+    return {"ok": True, "config": pub}
+
+
+@app.post("/api/myq/test-imap")
+async def api_myq_test_imap(body: dict | None = None):
+    try:
+        res = await myq_client.test_imap_connection(body or {})
+        return res
+    except myq_client.MyQError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/myq/test-ifttt")
+async def api_myq_test_ifttt(body: dict):
+    payload = body or {}
+    event_name = str(payload.get("event_name") or payload.get("ifttt_close_event") or "").strip()
+    raw_key = str(payload.get("ifttt_webhook_key") or "").strip()
+    if not raw_key or raw_key == "••••••••":
+        raw_key = str(myq_creds.load_config().get("ifttt_webhook_key") or "").strip()
+    try:
+        return await myq_client.fire_ifttt_event(
+            event_name=event_name,
+            webhook_key=raw_key,
+            value1=str(payload.get("alias") or "Test Vigie"),
+            value2="test",
+            value3="close",
+        )
+    except myq_client.MyQError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/myq/saved")
+def api_myq_saved_list(
+    jackery_sn: str | None = None,
+    location_id: str | None = None,
+):
+    devices = state.myq.list_devices(jackery_device_sn=jackery_sn)
+    if location_id and location_id.lower() != "all":
+        devices = [
+            d for d in devices
+            if (d.get("location_id") or "maison").lower() == location_id.lower()
+        ]
+    return {"devices": [_enrich_myq_for_ui(d) for d in devices]}
+
+
+@app.post("/api/myq/saved")
+async def api_myq_saved_upsert(body: dict):
+    payload = body or {}
+    door_id = payload.get("id") or payload.get("door_id")
+    alias = str(payload.get("alias") or "").strip()
+    myq_name = payload.get("myq_name")
+    loc_id = payload.get("location_id")
+    close_ev = payload.get("ifttt_close_event")
+    init_state = payload.get("initial_state")
+    j_sn = payload.get("jackery_device_sn")
+
+    clear_watts = False
+    motor_val: float | None = None
+    if "motor_watts" in payload:
+        raw_w = payload.get("motor_watts")
+        if raw_w is None or str(raw_w).strip() == "":
+            clear_watts = True
+        else:
+            try:
+                motor_val = max(0.0, float(raw_w))
+            except (TypeError, ValueError) as e:
+                raise HTTPException(400, "motor_watts doit être un nombre") from e
+
+    try:
+        saved = state.myq.upsert(
+            door_id=str(door_id).strip() if door_id else None,
+            alias=alias,
+            myq_name=str(myq_name) if myq_name is not None else None,
+            location_id=str(loc_id) if loc_id is not None else None,
+            ifttt_close_event=str(close_ev) if close_ev is not None else None,
+            motor_watts=motor_val,
+            clear_motor_watts=clear_watts,
+            initial_state=str(init_state).strip().lower() if init_state else None,
+            jackery_device_sn=str(j_sn) if j_sn is not None else None,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+    _record_myq_energy(saved)
+    await broadcast({
+        "type": "myq_updated",
+        "data": {"devices": [_enrich_myq_for_ui(d) for d in state.myq.list_devices()]},
+    })
+    return {"ok": True, "device": _enrich_myq_for_ui(saved)}
+
+
+@app.delete("/api/myq/saved/{door_id}")
+async def api_myq_saved_delete(door_id: str):
+    deleted = state.myq.delete(door_id)
+    if deleted:
+        await broadcast({
+            "type": "myq_updated",
+            "data": {"devices": [_enrich_myq_for_ui(d) for d in state.myq.list_devices()]},
+        })
+    return {"ok": True, "deleted": deleted}
+
+
+@app.post("/api/myq/poll")
+async def api_myq_poll(location_id: str | None = None):
+    cfg = myq_creds.load_config()
+    poll_info: dict[str, Any] = {"polled": False}
+    try:
+        poll_info = await myq_client.poll_imap_events(state.myq, cfg)
+    except myq_client.MyQError as e:
+        poll_info = {"polled": False, "error": str(e)}
+
+    for d in state.myq.list_devices():
+        _record_myq_energy(d)
+
+    all_devs = state.myq.list_devices()
+    if location_id and location_id.lower() != "all":
+        all_devs = [
+            d for d in all_devs
+            if (d.get("location_id") or "maison").lower() == location_id.lower()
+        ]
+    enriched_all = [_enrich_myq_for_ui(d) for d in state.myq.list_devices()]
+    await broadcast({"type": "myq_updated", "data": {"devices": enriched_all}})
+    return {
+        "ok": True,
+        "poll": poll_info,
+        "devices": [_enrich_myq_for_ui(d) for d in all_devs],
+    }
+
+
+@app.post("/api/myq/device/{door_id}/close")
+async def api_myq_device_close(door_id: str):
+    """Trigger an outbound IFTTT Maker Webhook to close a myQ garage door."""
+    door = state.myq.get(door_id)
+    if not door:
+        raise HTTPException(404, f"Porte de garage introuvable : {door_id}")
+    try:
+        res = await myq_client.trigger_close(door)
+    except myq_client.MyQError as e:
+        state.myq.record_error(door["id"], str(e))
+        await broadcast({
+            "type": "myq_updated",
+            "data": {"devices": [_enrich_myq_for_ui(d) for d in state.myq.list_devices()]},
+        })
+        raise HTTPException(400, str(e)) from e
+
+    updated, _ = state.myq.record_state_event(
+        door["id"],
+        "closing",
+        event_ts=time.time(),
+        source="ifttt",
+        summary=f"Commande IFTTT « {door.get('ifttt_close_event')} » envoyée",
+    )
+    # Accelerate IMAP polling for 2 minutes to catch physical close confirmation
+    state.myq_fast_poll_until = time.time() + 120.0
+    if updated:
+        _record_myq_energy(updated)
+    await broadcast({
+        "type": "myq_updated",
+        "data": {"devices": [_enrich_myq_for_ui(d) for d in state.myq.list_devices()]},
+    })
+    return {
+        "ok": True,
+        "ifttt": res,
+        "device": _enrich_myq_for_ui(updated or door),
+    }
+
+
+@app.post("/api/myq/device/{door_id}/state")
+async def api_myq_device_set_state(door_id: str, body: dict):
+    """Manually synchronize a door's Open/Closed state in Vigie."""
+    door = state.myq.get(door_id)
+    if not door:
+        raise HTTPException(404, f"Porte de garage introuvable : {door_id}")
+    new_state = str((body or {}).get("state") or "").strip().lower()
+    if new_state not in ("open", "closed", "stopped", "unknown"):
+        raise HTTPException(400, "État invalide (attendu: open, closed, stopped, unknown)")
+    updated, _ = state.myq.record_state_event(
+        door["id"],
+        new_state,
+        event_ts=time.time(),
+        source="manual",
+        summary="Synchronisation manuelle dans Vigie",
+    )
+    if updated:
+        _record_myq_energy(updated)
+    await broadcast({
+        "type": "myq_updated",
+        "data": {"devices": [_enrich_myq_for_ui(d) for d in state.myq.list_devices()]},
+    })
+    return {"ok": True, "device": _enrich_myq_for_ui(updated or door)}
+
+
+@app.post("/api/myq/device/{door_id}/rename")
+async def api_myq_device_rename(door_id: str, body: dict):
+    raw_name = str((body or {}).get("name") or (body or {}).get("alias") or "").strip()
+    if not raw_name:
+        raise HTTPException(400, "Le nom est requis.")
+    saved = state.myq.rename(door_id, raw_name)
+    if not saved:
+        raise HTTPException(404, f"Porte de garage introuvable : {door_id}")
+    _record_myq_energy(saved)
+    await broadcast({
+        "type": "myq_updated",
+        "data": {"devices": [_enrich_myq_for_ui(d) for d in state.myq.list_devices()]},
+    })
+    return {"ok": True, "device": _enrich_myq_for_ui(saved)}
+
+
+@app.post("/api/myq/webhook/{token}")
+async def api_myq_inbound_webhook(token: str, request: Request):
+    """Token-authenticated webhook for LAN automations (Shortcuts, Homebridge)
+    or future external tunnels."""
+    import secrets as _secrets
+    expected = myq_creds.ensure_webhook_token()
+    if not token or not expected or not _secrets.compare_digest(token.strip(), expected):
+        raise HTTPException(403, "Jeton webhook invalide.")
+
+    payload: dict[str, Any] = dict(request.query_params)
+    try:
+        body_json = await request.json()
+        if isinstance(body_json, dict):
+            payload.update(body_json)
+    except Exception:
+        pass
+
+    door_key = str(payload.get("door_id") or payload.get("door") or payload.get("name") or "").strip()
+    raw_state = str(payload.get("state") or payload.get("status") or "").strip().lower()
+    state_map = {
+        "open": "open", "opened": "open", "ouverte": "open", "ouvert": "open", "1": "open", "true": "open",
+        "close": "closed", "closed": "closed", "fermee": "closed", "fermée": "closed", "ferme": "closed", "0": "closed", "false": "closed",
+        "stopped": "stopped", "closing": "closing", "opening": "opening",
+    }
+    norm_state = state_map.get(raw_state)
+    if not norm_state:
+        raise HTTPException(400, "Paramètre 'state' invalide (attendu: open / closed).")
+
+    door = state.myq.get(door_key) if door_key else None
+    if door is None:
+        door = state.myq.match_door(door_key, door_key)
+    if door is None and door_key and myq_creds.load_config().get("auto_discover_doors", True):
+        door = state.myq.upsert(alias=door_key, myq_name=door_key, initial_state=norm_state)
+    if door is None:
+        raise HTTPException(404, "Aucune porte correspondante trouvée.")
+
+    updated, _ = state.myq.record_state_event(
+        door["id"],
+        norm_state,
+        event_ts=time.time(),
+        source="webhook",
+        summary=f"Webhook ({norm_state})",
+    )
+    if updated:
+        _record_myq_energy(updated)
+    await broadcast({
+        "type": "myq_updated",
+        "data": {"devices": [_enrich_myq_for_ui(d) for d in state.myq.list_devices()]},
+    })
+    return {"ok": True, "device": _enrich_myq_for_ui(updated or door)}
+
+
+@app.get("/api/myq/history/device")
+def api_myq_device_history(device_sn: str, hours: int = 24):
+    """Query 1-minute sample history for a myQ garage door."""
+    hours = max(1, min(hours, 24 * 30))
+    bucket_s = max(60, (hours * 3600) // 120)
+    sn = device_sn if device_sn.startswith("myq_") else state.myq.get_device_sn(device_sn)
+    rows = state.energy.history(sn, hours=hours, bucket_s=bucket_s) if getattr(state, "energy", None) else []
+
+    # Also compute exact open minutes & open event transitions at 1-min resolution
+    raw_1m = state.energy.history(sn, hours=hours, bucket_s=60) if getattr(state, "energy", None) else []
+    open_min = sum(1 for r in raw_1m if (r.get("equipment_status") or 0) in (1, 2, 3))
+    open_events = 0
+    prev_open = False
+    for r in raw_1m:
+        is_op = (r.get("equipment_status") or 0) in (1, 2, 3)
+        if is_op and not prev_open:
+            open_events += 1
+        prev_open = is_op
+
+    return {
+        "device_sn": sn,
+        "hours": hours,
+        "bucket_s": bucket_s,
+        "open_minutes": open_min,
+        "open_events": open_events,
+        "history": [
+            {
+                "ts": r["ts"],
+                "power_w": r.get("output_w", 0),
+                "energy_wh": r.get("output_wh", 0),
+                "equipment_status": r.get("equipment_status"),
+                "state_json": r.get("state_json"),
+            }
+            for r in rows
+        ],
+    }
+
+
 @app.get("/api/events")
 async def api_events(limit: int = 100, since: float = 0.0):
     """Return the bridge's recent event log (auth, poll, mqtt, session, etc.)
@@ -7721,20 +10237,23 @@ async def api_view_select_device(body: dict, request: Request, response: Respons
     # cookie and snapped back.
     request_auth = request.cookies.get(auth.COOKIE_NAME)
     new_id = str(device_id)
+    session = auth.verify_session(request_auth) if request_auth else None
+    request_user = session.get("u") if session else None
     for _ws, info in state.ws_clients.items():
-        # Only bump the requester's own session. If auth isn't enabled
-        # (no users yet), request_auth is None — fall back to the old
-        # prior-view match because there's no per-browser identifier.
-        if request_auth is not None:
-            if info.get("auth_token") == request_auth:
-                info["view_id"] = new_id
-        else:
-            if info.get("view_id") == request.cookies.get(VIEW_DEVICE_COOKIE):
-                info["view_id"] = new_id
-    # Push an immediate refresh so the UI doesn't wait for the next
-    # poll tick to repaint.
+        ws_auth = info.get("auth_token")
+        ws_session = auth.verify_session(ws_auth) if ws_auth else None
+        ws_user = ws_session.get("u") if ws_session else None
+        # Match if the authenticated username matches, or exact token matches,
+        # or if neither has an auth token, or if prior view matched cookie.
+        if (request_user and ws_user == request_user) or (ws_auth and ws_auth == request_auth) or (not request_auth and not ws_auth):
+            info["view_id"] = new_id
+        elif info.get("view_id") == request.cookies.get(VIEW_DEVICE_COOKIE):
+            info["view_id"] = new_id
+
+    # Compute immediate status for this view so the caller can update the UI instantly
+    new_status = serialize_status(view_device_id=new_id)
     await broadcast_status("status")
-    return {"ok": True, "device_id": new_id}
+    return {"ok": True, "device_id": new_id, "status": new_status}
 
 
 async def force_poll():
@@ -8087,7 +10606,10 @@ async def api_backup_setup_restore_run(body: dict):
 # Static UI
 @app.get("/")
 def index():
-    return FileResponse(WEB_DIR / "index.html")
+    return FileResponse(
+        WEB_DIR / "index.html",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
 
 
 # PWA manifest + service worker MUST live at the site root for the browser
@@ -8101,9 +10623,14 @@ def manifest():
 
 @app.get("/sw.js")
 def service_worker():
-    return FileResponse(WEB_DIR / "sw.js",
-                        media_type="application/javascript",
-                        headers={"Service-Worker-Allowed": "/"})
+    return FileResponse(
+        WEB_DIR / "sw.js",
+        media_type="application/javascript",
+        headers={
+            "Service-Worker-Allowed": "/",
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+        },
+    )
 
 
 # Wrap StaticFiles to send `Cache-Control: no-cache` so caching CDNs (e.g.

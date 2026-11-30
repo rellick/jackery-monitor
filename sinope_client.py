@@ -9,6 +9,7 @@ References Claude Gélinas' open-source neviweb/sinope implementations.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import logging
 import time
@@ -29,8 +30,11 @@ LOGOUT_URL = f"{HOST}/api/logout"
 LOCATIONS_URL = f"{HOST}/api/locations?account$id="
 DEVICES_URL = f"{HOST}/api/devices?location$id="
 GROUPS_URL = f"{HOST}/api/groups?location$id="
+NOTIFICATIONS_URL = f"{HOST}/api/notifications?location$id="
 DEVICE_ATTR_URL = f"{HOST}/api/device/{{device_id}}/attribute"
 SESSION_PATH = Path("/data/sinope-session.json")
+ACKNOWLEDGED_ALERTS_PATH = Path("/data/sinope-acknowledged-alerts.json")
+CUSTOM_DEVICES_PATH = Path("/data/sinope-custom-devices.json")
 
 DEFAULT_REQUEST_TIMEOUT = 15.0
 MIN_POLL_INTERVAL_S = 60.0  # Guard against tight polling loops; Neviweb rate limits
@@ -178,6 +182,88 @@ class SinopeClient:
         self._last_poll_ts: float = 0.0
         self._lock = asyncio.Lock()
         self._load_session()
+        self._acknowledged_alerts: dict[str, str] = self._load_acknowledged_alerts()
+        self._custom_devices: dict[str, dict[str, Any]] = self._load_custom_devices()
+
+    def _load_custom_devices(self) -> dict[str, dict[str, Any]]:
+        try:
+            if CUSTOM_DEVICES_PATH.exists():
+                data = json.loads(CUSTOM_DEVICES_PATH.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+        except Exception as e:
+            log.debug("Failed to load custom device configs: %s", e)
+        return {}
+
+    def _save_custom_devices(self, configs: dict[str, dict[str, Any]]) -> None:
+        try:
+            CUSTOM_DEVICES_PATH.parent.mkdir(parents=True, exist_ok=True)
+            CUSTOM_DEVICES_PATH.write_text(json.dumps(configs, indent=2), encoding="utf-8")
+        except Exception as e:
+            log.debug("Failed to save custom device configs: %s", e)
+
+    def set_custom_device_config(self, device_id: str | int, config: dict[str, Any]) -> dict[str, Any]:
+        """Override icon, load_type, or notes for a Sinopé device."""
+        customs = self._load_custom_devices()
+        dev_key = str(device_id).replace("sinope_", "")
+        current = customs.get(dev_key, {})
+        for k in ("icon", "load_type", "name", "notes"):
+            if k in config:
+                if config[k] is None:
+                    current.pop(k, None)
+                else:
+                    current[k] = config[k]
+        if current:
+            customs[dev_key] = current
+        else:
+            customs.pop(dev_key, None)
+        self._save_custom_devices(customs)
+        self._custom_devices = customs
+
+        # Re-apply to in-memory cached devices
+        for did, dev in self._cached_telemetry.items():
+            if str(did) == dev_key or str(dev.get("id")) == dev_key:
+                if current.get("icon"):
+                    dev["icon"] = current["icon"]
+                    dev["custom_icon"] = current["icon"]
+                elif "custom_icon" in dev:
+                    dev.pop("custom_icon", None)
+                if current.get("load_type"):
+                    dev["load_type"] = current["load_type"]
+                    dev["is_water_heater"] = (current["load_type"] == "water_heater")
+        return current
+
+    def get_custom_device_configs(self) -> dict[str, dict[str, Any]]:
+        return dict(self._custom_devices)
+
+    def _load_acknowledged_alerts(self) -> dict[str, str]:
+        try:
+            if ACKNOWLEDGED_ALERTS_PATH.exists():
+                data = json.loads(ACKNOWLEDGED_ALERTS_PATH.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+        except Exception as e:
+            log.debug("Failed to load acknowledged alerts: %s", e)
+        return {}
+
+    def _save_acknowledged_alerts(self, acks: dict[str, str]) -> None:
+        try:
+            ACKNOWLEDGED_ALERTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            ACKNOWLEDGED_ALERTS_PATH.write_text(json.dumps(acks, indent=2), encoding="utf-8")
+        except Exception as e:
+            log.debug("Failed to save acknowledged alerts: %s", e)
+
+    def acknowledge_alert(self, device_id: str | int, notif_date: str | None = None) -> None:
+        """Acknowledge a disconnection or maintenance alert for a device."""
+        acks = self._load_acknowledged_alerts()
+        acks[str(device_id)] = notif_date or datetime.now(timezone.utc).isoformat()
+        self._save_acknowledged_alerts(acks)
+        self._acknowledged_alerts = acks
+        for dev in self._cached_telemetry.values():
+            if str(dev.get("id")) == str(device_id):
+                dev["is_disconnected"] = False
+                dev["hours_offline"] = None
+                dev["disconnect_date"] = None
+                dev["missing_probe"] = False
+                dev["is_online"] = True
 
     def _load_session(self) -> None:
         try:
@@ -436,30 +522,52 @@ class SinopeClient:
             log.warning("Error fetching groups for location %s: %s", location_id, e)
             return {}
 
-    async def fetch_device_attributes(self, device_id: int | str) -> dict[str, Any]:
+    async def fetch_notifications_for_location(self, location_id: int | str) -> list[dict[str, Any]]:
+        """Fetch active/recent notifications from Neviweb for a location."""
+        url = f"{NOTIFICATIONS_URL}{location_id}"
+        try:
+            res = await self._request_with_reauth("GET", url)
+            if res.status_code != 200:
+                log.warning("Failed to fetch notifications for location %s: HTTP %s", location_id, res.status_code)
+                return []
+            data = res.json()
+            if isinstance(data, dict):
+                return data.get("notifications", [])
+            return []
+        except Exception as e:
+            log.warning("Error fetching notifications for location %s: %s", location_id, e)
+            return []
+
+    async def fetch_device_attributes(
+        self, device_id: int | str, requested_attrs: list[str] | None = None
+    ) -> dict[str, Any]:
         """Fetch real-time attributes for a single Sinopé device."""
-        attrs = [
-            "roomTemperature",
-            "roomSetpoint",
-            "outputPercentDisplay",
-            "loadWatt",
-            "loadWattNow",
-            "activePower",
-            "onOff",
-            "drStatus",
-            "hourlyKwhCount",
-            "batteryVoltage",
-            "batteryStatus",
-            "batteryPercentNormalized",
-            "waterLeakStatus",
-            "leakAlert",
-            "motorPosition",
-            "valveStatus",
-            "status",
-            "closure",
-            "waterTemperature",
-            "wifiRssi",
-        ]
+        if requested_attrs:
+            attrs = list(requested_attrs)
+        else:
+            attrs = [
+                "roomTemperature",
+                "roomSetpoint",
+                "setpointMode",
+                "outputPercentDisplay",
+                "loadWatt",
+                "loadWattNow",
+                "activePower",
+                "onOff",
+                "drStatus",
+                "hourlyKwhCount",
+                "batteryVoltage",
+                "batteryStatus",
+                "batteryPercentNormalized",
+                "waterLeakStatus",
+                "leakAlert",
+                "motorPosition",
+                "valveStatus",
+                "status",
+                "closure",
+                "waterTemperature",
+                "wifiRssi",
+            ]
         url = f"{DEVICE_ATTR_URL.format(device_id=device_id)}?attributes={','.join(attrs)}"
         res = await self._request_with_reauth("GET", url)
         if res.status_code != 200:
@@ -494,6 +602,7 @@ class SinopeClient:
         raw_attrs: dict[str, Any],
         loc_name: str,
         room_name: str | None = None,
+        notifications: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Convert raw Neviweb device + attributes into a normalized telemetry object."""
         dev_id = str(raw_dev.get("id"))
@@ -525,9 +634,74 @@ class SinopeClient:
 
         is_online = not _is_offline(raw_attrs)
 
+        # Check active/recent notifications for this device (disconnections, probe issues, low battery)
+        is_disconnected = False
+        hours_offline: int | None = None
+        disconnect_date: str | None = None
+        missing_probe = False
+        battery_low_alert = False
+
+        if notifications:
+            now_dt = datetime.now(timezone.utc)
+            acks = getattr(self, "_acknowledged_alerts", {})
+            for n in notifications:
+                nstatus = n.get("status") or {}
+                if nstatus.get("deleted") is True or nstatus.get("folder") == "trash":
+                    continue
+
+                ndata = n.get("data", {})
+                ndid = ndata.get("deviceId")
+                matches_dev = False
+                if ndid == raw_dev.get("id") or str(ndid) == str(dev_id):
+                    matches_dev = True
+                elif isinstance(ndid, list) and (raw_dev.get("id") in ndid or dev_id in ndid):
+                    matches_dev = True
+
+                if matches_dev:
+                    ntype = n.get("type")
+                    ndate = n.get("date")
+                    age_d = 999.0
+                    if ndate:
+                        try:
+                            dt = datetime.fromisoformat(ndate.replace("Z", "+00:00"))
+                            age_d = (now_dt - dt).total_seconds() / 86400.0
+                        except Exception:
+                            age_d = 999.0
+
+                    if ntype == "deviceDisconnected" and age_d <= 7.0 and not is_disconnected:
+                        ack_date = acks.get(str(dev_id)) or acks.get(str(raw_dev.get("id")))
+                        if ack_date and ndate:
+                            try:
+                                ack_dt = datetime.fromisoformat(ack_date.replace("Z", "+00:00"))
+                                notif_dt = datetime.fromisoformat(ndate.replace("Z", "+00:00"))
+                                if notif_dt <= ack_dt:
+                                    continue
+                            except Exception:
+                                pass
+
+                        is_disconnected = True
+                        hours_offline = _extract_int(ndata.get("hoursOffline")) or 48
+                        disconnect_date = ndate
+                        is_online = False
+                    elif ntype == "missingProbe" and age_d <= 7.0:
+                        ack_date = acks.get(str(dev_id)) or acks.get(str(raw_dev.get("id")))
+                        if ack_date and ndate:
+                            try:
+                                ack_dt = datetime.fromisoformat(ack_date.replace("Z", "+00:00"))
+                                notif_dt = datetime.fromisoformat(ndate.replace("Z", "+00:00"))
+                                if notif_dt <= ack_dt:
+                                    continue
+                            except Exception:
+                                pass
+                        missing_probe = True
+                    elif ntype == "batteryLow" and age_d <= 7.0:
+                        battery_low_alert = True
+
         # Temperatures & Setpoints (safe extraction from nested dict or bare float)
         room_temp_c = _extract_number(raw_attrs.get("roomTemperature"))
         setpoint_c = _extract_number(raw_attrs.get("roomSetpoint"))
+        setpoint_mode_raw = _extract_str(raw_attrs.get("setpointMode") or raw_attrs.get("setPointMode"))
+        setpoint_mode = setpoint_mode_raw.strip() if setpoint_mode_raw else None
         water_temp_c = _extract_number(
             raw_attrs.get("waterTemperature")
             or raw_attrs.get("waterTemp")
@@ -556,18 +730,91 @@ class SinopeClient:
         else:
             is_on = None
 
-        # Detect water heater controller (RM3500WF, Calypso, etc.) — never match leak sensors or valves
-        is_water_heater = bool(
-            device_type not in ("leak_sensor", "valve")
-            and (
-                sku.startswith("RM")
-                or sig_model.startswith("RM")
-                or "calypso" in model.lower()
-                or "chauffe-eau" in dev_name.lower()
-                or "water" in dev_name.lower()
-                or water_temp_c is not None
-            )
+        # Determine load type and water heater classification
+        search_text = f"{dev_name} {room_name or ''}".lower()
+
+        HEATING_KEYWORDS = (
+            "garage", "chauffe-garage", "aérotherme", "aerotherme",
+            "chaufferette", "chauffage", "radiant", "fournaise",
+            "fourneau", "dragon", "atelier", "hangar", "remise"
         )
+        SPA_KEYWORDS = ("spa", "jacuzzi", "bain tourbillon", "hot tub")
+        POOL_KEYWORDS = ("piscine", "pool", "filtreur", "pompe piscine")
+        EV_KEYWORDS = ("borne", "recharge", "ev", "vé", "char")
+        WATER_HEATER_KEYWORDS = (
+            "chauffe-eau", "chauffe eau", "eau chaude", "eau-chaude",
+            "water heater", "waterheater", "calypso", "ballon d'eau", "ballon eau", "réservoir eau"
+        )
+
+        is_space_heating = any(kw in search_text for kw in HEATING_KEYWORDS)
+        is_spa = any(kw in search_text for kw in SPA_KEYWORDS)
+        is_pool = any(kw in search_text for kw in POOL_KEYWORDS)
+        is_ev = any(kw in search_text for kw in EV_KEYWORDS)
+        is_named_water_heater = any(kw in search_text for kw in WATER_HEATER_KEYWORDS)
+
+        # Detect water heater controller (RM3500WF, Calypso, etc.) — never match leak sensors or valves
+        if device_type in ("leak_sensor", "valve"):
+            load_type = device_type
+            is_water_heater = False
+        elif device_type == "thermostat":
+            load_type = "thermostat"
+            is_water_heater = False
+        elif water_temp_c is not None:
+            load_type = "water_heater"
+            is_water_heater = True
+        elif is_named_water_heater and not is_space_heating:
+            load_type = "water_heater"
+            is_water_heater = True
+        elif is_space_heating:
+            load_type = "heating"
+            is_water_heater = False
+        elif is_spa:
+            load_type = "spa"
+            is_water_heater = False
+        elif is_pool:
+            load_type = "pool"
+            is_water_heater = False
+        elif is_ev:
+            load_type = "ev"
+            is_water_heater = False
+        elif (sku.startswith("RM35") or sig_model.startswith("RM35") or "calypso" in model.lower()):
+            load_type = "water_heater"
+            is_water_heater = True
+        else:
+            load_type = "controller"
+            is_water_heater = False
+
+        # Apply any explicit custom configuration override
+        dev_key = str(dev_id)
+        custom_cfg = self._custom_devices.get(dev_key) or self._custom_devices.get(f"sinope_{dev_key}")
+        custom_icon = None
+        if isinstance(custom_cfg, dict):
+            if custom_cfg.get("load_type"):
+                load_type = str(custom_cfg["load_type"])
+                is_water_heater = (load_type == "water_heater")
+            if custom_cfg.get("icon"):
+                custom_icon = str(custom_cfg["icon"])
+
+        if custom_icon:
+            icon = custom_icon
+        elif load_type == "water_heater":
+            icon = "🚿"
+        elif load_type == "heating":
+            icon = "🔥"
+        elif load_type == "spa":
+            icon = "♨️"
+        elif load_type == "pool":
+            icon = "🏊"
+        elif load_type == "ev":
+            icon = "🚗"
+        elif device_type == "thermostat":
+            icon = "🌡️"
+        elif device_type == "valve":
+            icon = "🛡️"
+        elif device_type == "leak_sensor":
+            icon = "💧"
+        else:
+            icon = "⚡"
 
         # Compute active power
         if load_watt_now is not None:
@@ -576,8 +823,8 @@ class SinopeClient:
             active_power_w = round(max(0.0, active_power), 1)
         elif device_type == "thermostat" and load_watt is not None and heat_level_pct is not None:
             active_power_w = round((heat_level_pct / 100.0) * load_watt, 1)
-        elif is_water_heater:
-            # Water heater controllers (RM3500WF) report real-time power draw via loadWattNow.
+        elif is_water_heater or load_type == "heating":
+            # Water heater controllers (RM3500WF) and garage heaters report real-time power draw via loadWattNow.
             # If loadWattNow is unavailable, fallback to 0.0 to prevent phantom energy accumulation
             # since internal mechanical thermostats cycle elements independently of relay state.
             active_power_w = 0.0
@@ -612,12 +859,26 @@ class SinopeClient:
             or raw_attrs.get("leak")
             or raw_attrs.get("waterAlarm")
         )
-        valve_status = _extract_str(
-            raw_attrs.get("valveStatus")
-            or raw_attrs.get("closure")
-            or raw_attrs.get("motorPosition")
-            or raw_attrs.get("status")
-        )
+        # Motor position and valve status:
+        # In Neviweb Sedna valves (VA4220WF, VA4221WF, VA4200, etc.),
+        # motorPosition reports: 0 = closed (FERMÉE), 100 = open (OUVERTE)
+        raw_motor_pos = raw_attrs.get("motorPosition")
+        motor_position = _extract_int(raw_motor_pos) if raw_motor_pos is not None else None
+        if motor_position is not None:
+            valve_status = "closed" if motor_position == 0 else "open"
+        else:
+            valve_status = None
+            for k in ("valveStatus", "closure", "status", "valve_status"):
+                val = raw_attrs.get(k)
+                if val is not None:
+                    s_val = str(val).strip().lower()
+                    if s_val in ("0", "closed", "close", "ferme", "fermee", "fermé", "fermée"):
+                        valve_status = "closed"
+                    elif s_val in ("100", "1", "open", "opened", "ouvert", "ouverte"):
+                        valve_status = "open"
+                    else:
+                        valve_status = s_val
+                    break
 
         # Map to configured location slug (e.g. "maison", "chalet")
         loc_cfg = locations.location_for_neviweb_name(loc_name)
@@ -631,6 +892,9 @@ class SinopeClient:
             "brand": "sinope",
             "model": model,
             "device_type": device_type,
+            "load_type": load_type,
+            "icon": icon,
+            "custom_icon": custom_icon,
             "is_water_heater": is_water_heater,
             "location_id": location_id,
             "location_name": loc_name,
@@ -638,6 +902,7 @@ class SinopeClient:
             "room_temp_c": room_temp_c,
             "water_temperature_c": water_temp_c,
             "setpoint_c": setpoint_c,
+            "setpoint_mode": setpoint_mode,
             "heat_level_pct": heat_level_pct,
             "load_watt": load_watt,
             "power_w": active_power_w,
@@ -646,7 +911,13 @@ class SinopeClient:
             "battery_v": battery_v,
             "battery_pct": battery_pct,
             "leak_status": leak_status,
+            "motor_position": motor_position,
             "valve_status": valve_status,
+            "is_disconnected": is_disconnected,
+            "hours_offline": hours_offline,
+            "disconnect_date": disconnect_date,
+            "missing_probe": missing_probe,
+            "battery_low_alert": battery_low_alert,
             "last_update_ts": time.time(),
         }
 
@@ -694,6 +965,7 @@ class SinopeClient:
                     continue
 
                 groups = await self.fetch_groups_for_location(loc_id)
+                notifs = await self.fetch_notifications_for_location(loc_id)
 
                 for d in devs:
                     did = d.get("id")
@@ -703,7 +975,9 @@ class SinopeClient:
                         gid = d.get("group$id")
                         room_name = groups.get(gid) if gid is not None else None
                         attrs = await self.fetch_device_attributes(did)
-                        formatted = self._classify_and_format_device(d, attrs, loc_name, room_name=room_name)
+                        formatted = self._classify_and_format_device(
+                            d, attrs, loc_name, room_name=room_name, notifications=notifs
+                        )
                         all_results.append(formatted)
                         self._cached_telemetry[str(did)] = formatted
                     except Exception as e:
@@ -735,7 +1009,7 @@ class SinopeClient:
             if loc_cfg and loc_cfg.get("neviweb_id"):
                 neviweb_id = loc_cfg["neviweb_id"]
             else:
-                target_name = (loc_cfg.get("neviweb_name") if loc_cfg else str(location_id_or_name)).strip().lower()
+                target_name = str((loc_cfg.get("neviweb_name") if loc_cfg else None) or location_id_or_name).strip().lower()
                 raw_locs = self._cached_locations or await self.fetch_locations()
                 for rl in raw_locs:
                     if str(rl.get("name") or "").strip().lower() == target_name:
@@ -777,7 +1051,12 @@ class SinopeClient:
         clamped = max(5.0, min(30.0, rounded))
 
         url = DEVICE_ATTR_URL.format(device_id=dev_id_str)
-        payload = {"roomSetpoint": clamped}
+        cur_mode = (self._cached_telemetry.get(dev_id_str, {}).get("setpoint_mode") or "").lower()
+        payload: dict[str, Any] = {"roomSetpoint": clamped}
+        # If currently in auto or autoBypass, explicitly tell Neviweb to enter autoBypass
+        if cur_mode in ("auto", "autobypass"):
+            payload["setpointMode"] = "autoBypass"
+
         res = await self._request_with_reauth("PUT", url, json=payload)
         if res.status_code != 200:
             raise SinopeTransientError(f"Failed to set Sinopé setpoint for {dev_id_str}: HTTP {res.status_code}")
@@ -790,6 +1069,8 @@ class SinopeClient:
         # Optimistically update in-memory cache while preserving duty cycle %
         if dev_id_str in self._cached_telemetry:
             self._cached_telemetry[dev_id_str]["setpoint_c"] = clamped
+            if cur_mode == "auto":
+                self._cached_telemetry[dev_id_str]["setpoint_mode"] = "autoBypass"
             self._cached_telemetry[dev_id_str]["last_update_ts"] = time.time()
 
         return {
@@ -797,6 +1078,78 @@ class SinopeClient:
             "device_id": dev_id_str,
             "device_sn": f"sinope_{dev_id_str}",
             "setpoint_c": clamped,
+            "setpoint_mode": self._cached_telemetry.get(dev_id_str, {}).get("setpoint_mode"),
+            "device": self._cached_telemetry.get(dev_id_str),
+        }
+
+    async def set_thermostat_mode(self, device_id: int | str, mode: str) -> dict[str, Any]:
+        """Set schedule/operating mode on a Sinopé thermostat ('auto' or 'manual')."""
+        dev_id_str = str(device_id).removeprefix("sinope_").strip()
+        if not dev_id_str:
+            raise SinopeError("device_id is required")
+        mode_norm = (mode or "").strip().lower()
+        if mode_norm not in ("auto", "manual", "off"):
+            raise SinopeError(f"Invalid mode '{mode}': must be 'auto', 'manual', or 'off'")
+
+        prev_sp = self._cached_telemetry.get(dev_id_str, {}).get("setpoint_c")
+        url = DEVICE_ATTR_URL.format(device_id=dev_id_str)
+        payload = {"setpointMode": mode_norm}
+        res = await self._request_with_reauth("PUT", url, json=payload)
+        if res.status_code != 200:
+            raise SinopeTransientError(f"Failed to set Sinopé setpointMode for {dev_id_str}: HTTP {res.status_code}")
+        data = res.json() if res.content else {}
+        if isinstance(data, dict) and "error" in data and data["error"]:
+            err = data["error"]
+            code = err.get("code") if isinstance(err, dict) else str(err)
+            raise SinopeError(f"Neviweb rejected setpointMode update for {dev_id_str}: {code}")
+
+        # Re-fetch attributes for this device to capture new setpointMode and restored scheduled roomSetpoint
+        target_sp = prev_sp
+        target_mode = mode_norm
+        try:
+            if mode_norm == "auto":
+                # When resuming schedule ('auto'), Neviweb takes ~0.6s to 1.2s to recompute the scheduled roomSetpoint.
+                # Query lightweight attributes (roomSetpoint, setpointMode) with a short retry loop.
+                for attempt in range(3):
+                    await asyncio.sleep(0.6 if attempt == 0 else 0.4)
+                    try:
+                        attrs = await self.fetch_device_attributes(dev_id_str, requested_attrs=["roomSetpoint", "setpointMode"])
+                        sp = _extract_number(attrs.get("roomSetpoint"))
+                        sm = _extract_str(attrs.get("setpointMode"))
+                        if sm:
+                            target_mode = sm.strip()
+                        if sp is not None:
+                            target_sp = sp
+                            # If setpoint changed from bypass setpoint or if setpointMode settled to auto, accept immediately
+                            if (prev_sp is not None and abs(sp - prev_sp) > 0.01) or (target_mode == "auto" and attempt >= 1):
+                                break
+                    except Exception as poll_err:
+                        log.debug("Polling roomSetpoint after mode change attempt %d failed: %s", attempt, poll_err)
+            else:
+                attrs = await self.fetch_device_attributes(dev_id_str, requested_attrs=["roomSetpoint", "setpointMode"])
+                sp = _extract_number(attrs.get("roomSetpoint"))
+                sm = _extract_str(attrs.get("setpointMode"))
+                if sm:
+                    target_mode = sm.strip()
+                if sp is not None:
+                    target_sp = sp
+
+            if dev_id_str in self._cached_telemetry:
+                self._cached_telemetry[dev_id_str]["setpoint_mode"] = target_mode
+                if target_sp is not None:
+                    self._cached_telemetry[dev_id_str]["setpoint_c"] = target_sp
+                self._cached_telemetry[dev_id_str]["last_update_ts"] = time.time()
+        except Exception as e:
+            log.warning("Could not refresh attributes after setpointMode change for %s: %s", dev_id_str, e)
+            if dev_id_str in self._cached_telemetry:
+                self._cached_telemetry[dev_id_str]["setpoint_mode"] = mode_norm
+
+        return {
+            "ok": True,
+            "device_id": dev_id_str,
+            "device_sn": f"sinope_{dev_id_str}",
+            "setpoint_mode": self._cached_telemetry.get(dev_id_str, {}).get("setpoint_mode", target_mode),
+            "setpoint_c": self._cached_telemetry.get(dev_id_str, {}).get("setpoint_c", target_sp),
             "device": self._cached_telemetry.get(dev_id_str),
         }
 
@@ -827,6 +1180,43 @@ class SinopeClient:
             "device_id": dev_id_str,
             "device_sn": f"sinope_{dev_id_str}",
             "is_on": bool(is_on),
+            "device": self._cached_telemetry.get(dev_id_str),
+        }
+
+    async def set_valve_state(self, device_id: int | str, is_closed: bool) -> dict[str, Any]:
+        """Open or close a Sinopé Sedna water valve (closure: 0 = closed, 100 = open)."""
+        dev_id_str = str(device_id).removeprefix("sinope_").strip()
+        if not dev_id_str:
+            raise SinopeError("device_id is required")
+        url = DEVICE_ATTR_URL.format(device_id=dev_id_str)
+        # Sedna VA4220 / VA4221 supports motorTargetPosition and closure: 0 (close) or 100 (open)
+        target_pos = 0 if is_closed else 100
+        payload = {
+            "motorTargetPosition": target_pos,
+            "closure": target_pos,
+        }
+        res = await self._request_with_reauth("PUT", url, json=payload)
+        if res.status_code != 200:
+            raise SinopeTransientError(f"Failed to set Sinopé valve state for {dev_id_str}: HTTP {res.status_code}")
+        data = res.json() if res.content else {}
+        if isinstance(data, dict) and "error" in data and data["error"]:
+            err = data["error"]
+            code = err.get("code") if isinstance(err, dict) else str(err)
+            raise SinopeError(f"Neviweb rejected valve state update for {dev_id_str}: {code}")
+
+        val_str = "closed" if is_closed else "open"
+        if dev_id_str in self._cached_telemetry:
+            self._cached_telemetry[dev_id_str]["valve_status"] = val_str
+            self._cached_telemetry[dev_id_str]["motor_position"] = target_pos
+            self._cached_telemetry[dev_id_str]["closure"] = target_pos
+            self._cached_telemetry[dev_id_str]["last_update_ts"] = time.time()
+
+        return {
+            "ok": True,
+            "device_id": dev_id_str,
+            "device_sn": f"sinope_{dev_id_str}",
+            "is_closed": bool(is_closed),
+            "valve_status": val_str,
             "device": self._cached_telemetry.get(dev_id_str),
         }
 

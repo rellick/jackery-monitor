@@ -51,195 +51,232 @@ COST_PATH = os.environ.get("JACKERY_COST_FILE", "/data/cost.json")
 DEFAULT_PLAN: dict[str, Any] = {
     "type": "flat",
     "rate_per_kwh": 0.30,
-    "currency": "USD",
+    "currency": "CAD",
 }
 
-# Built-in plan presets. Rates are approximate as of 2026-04 — users on
-# these utilities should verify current rates and override via custom.
+# Built-in plan presets. Hydro-Québec plans come first for Vigie;
+# legacy US utility presets carry hidden_ui=True so backend tests and
+# saved configs keep working while the UI stays focused on Hydro-Québec.
 PRESETS: dict[str, dict[str, Any]] = {
-    "flat-default": {
-        "label": "Flat $0.30/kWh",
-        "plan": {"type": "flat", "rate_per_kwh": 0.30, "currency": "USD"},
-    },
-    "pge-ev2a": {
-        "label": "PG&E EV2-A (CA)",
-        "plan": {
-            "type": "tou",
-            "currency": "USD",
-            "tou_rates": [
-                # SUMMER (Jun-Sep): peak rates much higher. All values
-                # approximate; user must edit to match their actual bill.
-                {"start_hour": 16, "end_hour": 21, "rate": 0.61,
-                 "label": "summer peak",
-                 "months": [6, 7, 8, 9]},
-                {"start_hour": 15, "end_hour": 16, "rate": 0.51,
-                 "label": "summer partial-peak",
-                 "months": [6, 7, 8, 9]},
-                {"start_hour": 21, "end_hour": 24, "rate": 0.51,
-                 "label": "summer partial-peak",
-                 "months": [6, 7, 8, 9]},
-                {"start_hour": 0, "end_hour": 15, "rate": 0.31,
-                 "label": "summer off-peak",
-                 "months": [6, 7, 8, 9]},
-                # WINTER (Oct-May): same windows, lower peak/partial-peak.
-                {"start_hour": 16, "end_hour": 21, "rate": 0.49,
-                 "label": "winter peak",
-                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
-                {"start_hour": 15, "end_hour": 16, "rate": 0.46,
-                 "label": "winter partial-peak",
-                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
-                {"start_hour": 21, "end_hour": 24, "rate": 0.46,
-                 "label": "winter partial-peak",
-                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
-                {"start_hour": 0, "end_hour": 15, "rate": 0.31,
-                 "label": "winter off-peak",
-                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
-            ],
-        },
-    },
-    "pge-etouc": {
-        "label": "PG&E E-TOU-C (CA)",
-        "plan": {
-            "type": "tou",
-            "currency": "USD",
-            "tou_rates": [
-                # Summer (Jun-Sep): higher peak.
-                {"start_hour": 16, "end_hour": 21, "rate": 0.55,
-                 "label": "summer peak", "months": [6, 7, 8, 9]},
-                {"start_hour": 0, "end_hour": 16, "rate": 0.42,
-                 "label": "summer off-peak", "months": [6, 7, 8, 9]},
-                {"start_hour": 21, "end_hour": 24, "rate": 0.42,
-                 "label": "summer off-peak", "months": [6, 7, 8, 9]},
-                # Winter (Oct-May).
-                {"start_hour": 16, "end_hour": 21, "rate": 0.45,
-                 "label": "winter peak",
-                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
-                {"start_hour": 0, "end_hour": 16, "rate": 0.40,
-                 "label": "winter off-peak",
-                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
-                {"start_hour": 21, "end_hour": 24, "rate": 0.40,
-                 "label": "winter off-peak",
-                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
-            ],
-        },
-    },
-    "sce-touprime": {
-        "label": "SCE TOU-D-PRIME (CA)",
-        "plan": {
-            "type": "tou",
-            "currency": "USD",
-            "tou_rates": [
-                # Summer (Jun-Sep).
-                {"start_hour": 16, "end_hour": 21, "rate": 0.55,
-                 "label": "summer peak", "months": [6, 7, 8, 9]},
-                {"start_hour": 0, "end_hour": 16, "rate": 0.30,
-                 "label": "summer off-peak", "months": [6, 7, 8, 9]},
-                {"start_hour": 21, "end_hour": 24, "rate": 0.30,
-                 "label": "summer off-peak", "months": [6, 7, 8, 9]},
-                # Winter (Oct-May): cheaper everything.
-                {"start_hour": 16, "end_hour": 21, "rate": 0.42,
-                 "label": "winter peak",
-                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
-                {"start_hour": 0, "end_hour": 16, "rate": 0.27,
-                 "label": "winter off-peak",
-                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
-                {"start_hour": 21, "end_hour": 24, "rate": 0.27,
-                 "label": "winter off-peak",
-                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
-            ],
-        },
-    },
-    "hq-tarif-d-tdt": {
-        "label": "Hydro-Québec Tarif D (différencié)",
+    "hq-tarif-flex-d": {
+        "label": "Hydro-Québec Tarif Flex D (2e tranche — tarif suivant > 40 kWh/j)",
         "plan": {
             "type": "tou",
             "currency": "CAD",
             "holiday_calendar": "CA-QC",
+            "tier": "tier2",
+            "tier_label": "2e tranche (> 40 kWh/jour)",
+            "daily_threshold_kwh": 40.0,
             "tou_rates": [
-                # WINTER (Dec 1 – Mar 31) — 2nd tier rates (excess beyond daily quota)
-                # Night: 23h - 6h (all days)
-                {"start_hour": 0, "end_hour": 6, "rate": 0.04972,
-                 "label": "winter night", "months": [12, 1, 2, 3]},
-                # Peak: 6h - 10h and 16h - 20h (weekdays, excluding holidays)
-                {"start_hour": 6, "end_hour": 10, "rate": 0.21964,
-                 "label": "winter peak (AM)", "months": [12, 1, 2, 3],
+                # WINTER (Dec 1 – Mar 31) — 2nd tier rates (> 40 kWh/jour)
+                {"start_hour": 6, "end_hour": 10, "rate": 0.55832,
+                 "label": "Pointe hivernale (matin)", "months": [12, 1, 2, 3],
                  "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                {"start_hour": 16, "end_hour": 20, "rate": 0.21964,
-                 "label": "winter peak (PM)", "months": [12, 1, 2, 3],
+                {"start_hour": 16, "end_hour": 20, "rate": 0.55832,
+                 "label": "Pointe hivernale (soir)", "months": [12, 1, 2, 3],
                  "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                # Off-peak: 10h - 16h and 20h - 23h (weekdays, excluding holidays)
-                {"start_hour": 10, "end_hour": 16, "rate": 0.08851,
-                 "label": "winter off-peak", "months": [12, 1, 2, 3],
+                {"start_hour": 0, "end_hour": 6, "rate": 0.09103,
+                 "label": "Hors pointe hivernal (2e tranche)", "months": [12, 1, 2, 3]},
+                {"start_hour": 10, "end_hour": 16, "rate": 0.09103,
+                 "label": "Hors pointe hivernal (2e tranche)", "months": [12, 1, 2, 3],
                  "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                {"start_hour": 20, "end_hour": 23, "rate": 0.08851,
-                 "label": "winter off-peak", "months": [12, 1, 2, 3],
-                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                # Off-peak: 6h - 23h (weekends and holidays)
-                {"start_hour": 6, "end_hour": 23, "rate": 0.08851,
-                 "label": "winter weekend/holiday off-peak", "months": [12, 1, 2, 3],
+                {"start_hour": 20, "end_hour": 24, "rate": 0.09103,
+                 "label": "Hors pointe hivernal (2e tranche)", "months": [12, 1, 2, 3]},
+                {"start_hour": 6, "end_hour": 20, "rate": 0.09103,
+                 "label": "Fin de sem. / férié hivernal (2e tranche)", "months": [12, 1, 2, 3],
                  "weekdays": [6, 7], "holidays": "include"},
-                # Night: 23h - 24h (all days)
-                {"start_hour": 23, "end_hour": 24, "rate": 0.04972,
-                 "label": "winter night", "months": [12, 1, 2, 3]},
-
-                # SUMMER (Apr 1 – Nov 30) — 2nd tier rates
-                # Night: 23h - 6h (all days)
-                {"start_hour": 0, "end_hour": 6, "rate": 0.04972,
-                 "label": "summer night", "months": [4, 5, 6, 7, 8, 9, 10, 11]},
-                # Off-peak: 6h - 16h (weekdays, excluding holidays)
-                {"start_hour": 6, "end_hour": 16, "rate": 0.10652,
-                 "label": "summer off-peak", "months": [4, 5, 6, 7, 8, 9, 10, 11],
-                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                # Peak: 16h - 20h (weekdays, excluding holidays)
-                {"start_hour": 16, "end_hour": 20, "rate": 0.18576,
-                 "label": "summer peak", "months": [4, 5, 6, 7, 8, 9, 10, 11],
-                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                # Off-peak: 20h - 23h (weekdays, excluding holidays)
-                {"start_hour": 20, "end_hour": 23, "rate": 0.10652,
-                 "label": "summer off-peak", "months": [4, 5, 6, 7, 8, 9, 10, 11],
-                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                # Off-peak: 6h - 23h (weekends and holidays)
-                {"start_hour": 6, "end_hour": 23, "rate": 0.10652,
-                 "label": "summer weekend/holiday off-peak", "months": [4, 5, 6, 7, 8, 9, 10, 11],
-                 "weekdays": [6, 7], "holidays": "include"},
-                # Night: 23h - 24h (all days)
-                {"start_hour": 23, "end_hour": 24, "rate": 0.04972,
-                 "label": "summer night", "months": [4, 5, 6, 7, 8, 9, 10, 11]},
+                # SUMMER / NON-WINTER (Apr 1 – Nov 30) — 2nd tier Tarif D (> 40 kWh/jour)
+                {"start_hour": 0, "end_hour": 24, "rate": 0.10652,
+                 "label": "Tarif estival (2e tranche)", "months": [4, 5, 6, 7, 8, 9, 10, 11]},
             ],
         },
     },
-    "hq-tarif-flex-d": {
-        "label": "Hydro-Québec Tarif Flex D",
+    "hq-tarif-flex-d-patrimonial": {
+        "label": "Hydro-Québec Tarif Flex D (1re tranche — bloc patrimonial ≤ 40 kWh/j)",
+        "plan": {
+            "type": "tou",
+            "currency": "CAD",
+            "holiday_calendar": "CA-QC",
+            "tier": "tier1",
+            "tier_label": "1re tranche (bloc patrimonial ≤ 40 kWh/jour)",
+            "daily_threshold_kwh": 40.0,
+            "tou_rates": [
+                {"start_hour": 6, "end_hour": 10, "rate": 0.55832,
+                 "label": "Pointe hivernale (matin)", "months": [12, 1, 2, 3],
+                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
+                {"start_hour": 16, "end_hour": 20, "rate": 0.55832,
+                 "label": "Pointe hivernale (soir)", "months": [12, 1, 2, 3],
+                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
+                {"start_hour": 0, "end_hour": 6, "rate": 0.04886,
+                 "label": "Hors pointe hivernal (1re tranche)", "months": [12, 1, 2, 3]},
+                {"start_hour": 10, "end_hour": 16, "rate": 0.04886,
+                 "label": "Hors pointe hivernal (1re tranche)", "months": [12, 1, 2, 3],
+                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
+                {"start_hour": 20, "end_hour": 24, "rate": 0.04886,
+                 "label": "Hors pointe hivernal (1re tranche)", "months": [12, 1, 2, 3]},
+                {"start_hour": 6, "end_hour": 20, "rate": 0.04886,
+                 "label": "Fin de sem. / férié hivernal (1re tranche)", "months": [12, 1, 2, 3],
+                 "weekdays": [6, 7], "holidays": "include"},
+                {"start_hour": 0, "end_hour": 24, "rate": 0.07065,
+                 "label": "Tarif estival (1re tranche)", "months": [4, 5, 6, 7, 8, 9, 10, 11]},
+            ],
+        },
+    },
+    "hq-tarif-d": {
+        "label": "Hydro-Québec Tarif D (2e tranche — tarif suivant > 40 kWh/j)",
+        "plan": {
+            "type": "flat",
+            "rate_per_kwh": 0.10652,
+            "currency": "CAD",
+            "tier": "tier2",
+            "tier_label": "2e tranche (> 40 kWh/jour)",
+            "daily_threshold_kwh": 40.0,
+        },
+    },
+    "hq-tarif-d-patrimonial": {
+        "label": "Hydro-Québec Tarif D (1re tranche — bloc patrimonial ≤ 40 kWh/j)",
+        "plan": {
+            "type": "flat",
+            "rate_per_kwh": 0.07065,
+            "currency": "CAD",
+            "tier": "tier1",
+            "tier_label": "1re tranche (bloc patrimonial ≤ 40 kWh/jour)",
+            "daily_threshold_kwh": 40.0,
+        },
+    },
+    "hq-tarif-d-tdt": {
+        "label": "Hydro-Québec Tarif D à tarification différenciée dans le temps",
         "plan": {
             "type": "tou",
             "currency": "CAD",
             "holiday_calendar": "CA-QC",
             "tou_rates": [
                 # WINTER (Dec 1 – Mar 31)
-                # Morning peak: 6h - 9h (weekdays, excluding holidays)
-                {"start_hour": 6, "end_hour": 9, "rate": 0.55832,
-                 "label": "winter peak (AM)", "months": [12, 1, 2, 3],
+                {"start_hour": 0, "end_hour": 6, "rate": 0.04972,
+                 "label": "Nuit hivernale", "months": [12, 1, 2, 3]},
+                {"start_hour": 6, "end_hour": 10, "rate": 0.21964,
+                 "label": "Pointe hivernale (matin)", "months": [12, 1, 2, 3],
                  "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                # Evening peak: 16h - 20h (weekdays, excluding holidays)
-                {"start_hour": 16, "end_hour": 20, "rate": 0.55832,
-                 "label": "winter peak (PM)", "months": [12, 1, 2, 3],
+                {"start_hour": 16, "end_hour": 20, "rate": 0.21964,
+                 "label": "Pointe hivernale (soir)", "months": [12, 1, 2, 3],
                  "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                # Winter base (all other weekday hours)
-                {"start_hour": 0, "end_hour": 6, "rate": 0.04712,
-                 "label": "winter base", "months": [12, 1, 2, 3]},
-                {"start_hour": 9, "end_hour": 16, "rate": 0.04712,
-                 "label": "winter base", "months": [12, 1, 2, 3],
+                {"start_hour": 10, "end_hour": 16, "rate": 0.08851,
+                 "label": "Hors pointe hivernal", "months": [12, 1, 2, 3],
                  "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                {"start_hour": 20, "end_hour": 24, "rate": 0.04712,
-                 "label": "winter base", "months": [12, 1, 2, 3]},
-                # Winter weekends / holidays (all day base rate)
-                {"start_hour": 6, "end_hour": 20, "rate": 0.04712,
-                 "label": "winter weekend/holiday base", "months": [12, 1, 2, 3],
+                {"start_hour": 20, "end_hour": 23, "rate": 0.08851,
+                 "label": "Hors pointe hivernal", "months": [12, 1, 2, 3],
+                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
+                {"start_hour": 6, "end_hour": 23, "rate": 0.08851,
+                 "label": "Fin de sem. / férié hivernal", "months": [12, 1, 2, 3],
                  "weekdays": [6, 7], "holidays": "include"},
-
-                # SUMMER / NON-WINTER (Apr 1 – Nov 30) — domestic baseline rate
-                {"start_hour": 0, "end_hour": 24, "rate": 0.08500,
-                 "label": "summer base", "months": [4, 5, 6, 7, 8, 9, 10, 11]},
+                {"start_hour": 23, "end_hour": 24, "rate": 0.04972,
+                 "label": "Nuit hivernale", "months": [12, 1, 2, 3]},
+                # SUMMER (Apr 1 – Nov 30)
+                {"start_hour": 0, "end_hour": 6, "rate": 0.04972,
+                 "label": "Nuit estivale", "months": [4, 5, 6, 7, 8, 9, 10, 11]},
+                {"start_hour": 6, "end_hour": 16, "rate": 0.10652,
+                 "label": "Hors pointe estival", "months": [4, 5, 6, 7, 8, 9, 10, 11],
+                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
+                {"start_hour": 16, "end_hour": 20, "rate": 0.18576,
+                 "label": "Pointe estivale", "months": [4, 5, 6, 7, 8, 9, 10, 11],
+                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
+                {"start_hour": 20, "end_hour": 23, "rate": 0.10652,
+                 "label": "Hors pointe estival", "months": [4, 5, 6, 7, 8, 9, 10, 11],
+                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
+                {"start_hour": 6, "end_hour": 23, "rate": 0.10652,
+                 "label": "Fin de sem. / férié estival", "months": [4, 5, 6, 7, 8, 9, 10, 11],
+                 "weekdays": [6, 7], "holidays": "include"},
+                {"start_hour": 23, "end_hour": 24, "rate": 0.04972,
+                 "label": "Nuit estivale", "months": [4, 5, 6, 7, 8, 9, 10, 11]},
+            ],
+        },
+    },
+    "flat-default": {
+        "label": "Tarif fixe 0,30 $/kWh",
+        "hidden_ui": True,
+        "plan": {"type": "flat", "rate_per_kwh": 0.30, "currency": "USD"},
+    },
+    "pge-ev2a": {
+        "label": "PG&E EV2-A (CA)",
+        "hidden_ui": True,
+        "plan": {
+            "type": "tou",
+            "currency": "USD",
+            "tou_rates": [
+                {"start_hour": 16, "end_hour": 21, "rate": 0.61,
+                 "label": "Pointe estivale",
+                 "months": [6, 7, 8, 9]},
+                {"start_hour": 15, "end_hour": 16, "rate": 0.51,
+                 "label": "Demi-pointe estivale",
+                 "months": [6, 7, 8, 9]},
+                {"start_hour": 21, "end_hour": 24, "rate": 0.51,
+                 "label": "Demi-pointe estivale",
+                 "months": [6, 7, 8, 9]},
+                {"start_hour": 0, "end_hour": 15, "rate": 0.31,
+                 "label": "Hors pointe estival",
+                 "months": [6, 7, 8, 9]},
+                {"start_hour": 16, "end_hour": 21, "rate": 0.49,
+                 "label": "Pointe hivernale",
+                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
+                {"start_hour": 15, "end_hour": 16, "rate": 0.46,
+                 "label": "Demi-pointe hivernale",
+                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
+                {"start_hour": 21, "end_hour": 24, "rate": 0.46,
+                 "label": "Demi-pointe hivernale",
+                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
+                {"start_hour": 0, "end_hour": 15, "rate": 0.31,
+                 "label": "Hors pointe hivernal",
+                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
+            ],
+        },
+    },
+    "pge-etouc": {
+        "label": "PG&E E-TOU-C (CA)",
+        "hidden_ui": True,
+        "plan": {
+            "type": "tou",
+            "currency": "USD",
+            "tou_rates": [
+                {"start_hour": 16, "end_hour": 21, "rate": 0.55,
+                 "label": "Pointe estivale", "months": [6, 7, 8, 9]},
+                {"start_hour": 0, "end_hour": 16, "rate": 0.42,
+                 "label": "Hors pointe estival", "months": [6, 7, 8, 9]},
+                {"start_hour": 21, "end_hour": 24, "rate": 0.42,
+                 "label": "Hors pointe estival", "months": [6, 7, 8, 9]},
+                {"start_hour": 16, "end_hour": 21, "rate": 0.45,
+                 "label": "Pointe hivernale",
+                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
+                {"start_hour": 0, "end_hour": 16, "rate": 0.40,
+                 "label": "Hors pointe hivernal",
+                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
+                {"start_hour": 21, "end_hour": 24, "rate": 0.40,
+                 "label": "Hors pointe hivernal",
+                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
+            ],
+        },
+    },
+    "sce-touprime": {
+        "label": "SCE TOU-D-PRIME (CA)",
+        "hidden_ui": True,
+        "plan": {
+            "type": "tou",
+            "currency": "USD",
+            "tou_rates": [
+                {"start_hour": 16, "end_hour": 21, "rate": 0.55,
+                 "label": "Pointe estivale", "months": [6, 7, 8, 9]},
+                {"start_hour": 0, "end_hour": 16, "rate": 0.30,
+                 "label": "Hors pointe estival", "months": [6, 7, 8, 9]},
+                {"start_hour": 21, "end_hour": 24, "rate": 0.30,
+                 "label": "Hors pointe estival", "months": [6, 7, 8, 9]},
+                {"start_hour": 16, "end_hour": 21, "rate": 0.42,
+                 "label": "Pointe hivernale",
+                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
+                {"start_hour": 0, "end_hour": 16, "rate": 0.27,
+                 "label": "Hors pointe hivernal",
+                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
+                {"start_hour": 21, "end_hour": 24, "rate": 0.27,
+                 "label": "Hors pointe hivernal",
+                 "months": [1, 2, 3, 4, 5, 10, 11, 12]},
             ],
         },
     },
@@ -350,7 +387,17 @@ def _validate(plan: dict[str, Any]) -> dict[str, Any] | None:
             return None
         if not 0 <= rate <= 5.0:
             return None
-        return {"type": "flat", "rate_per_kwh": rate, "currency": currency}
+        out_flat: dict[str, Any] = {"type": "flat", "rate_per_kwh": rate, "currency": currency}
+        if plan.get("tier"):
+            out_flat["tier"] = str(plan["tier"])[:32]
+        if plan.get("tier_label"):
+            out_flat["tier_label"] = str(plan["tier_label"])[:64]
+        if plan.get("daily_threshold_kwh") is not None:
+            try:
+                out_flat["daily_threshold_kwh"] = float(plan["daily_threshold_kwh"])
+            except (ValueError, TypeError):
+                pass
+        return out_flat
     if plan_type == "tou":
         slots_in = plan.get("tou_rates") or []
         if not isinstance(slots_in, list) or not slots_in:
@@ -435,6 +482,15 @@ def _validate(plan: dict[str, Any]) -> dict[str, Any] | None:
             "currency": currency,
             "tou_rates": slots_out,
         }
+        if plan.get("tier"):
+            out_plan["tier"] = str(plan["tier"])[:32]
+        if plan.get("tier_label"):
+            out_plan["tier_label"] = str(plan["tier_label"])[:64]
+        if plan.get("daily_threshold_kwh") is not None:
+            try:
+                out_plan["daily_threshold_kwh"] = float(plan["daily_threshold_kwh"])
+            except (ValueError, TypeError):
+                pass
         if plan.get("holiday_calendar"):
             out_plan["holiday_calendar"] = str(plan["holiday_calendar"])[:32]
         if plan.get("holidays"):
@@ -745,6 +801,15 @@ def cost_breakdown(history: list[dict[str, Any]],
     tagged = tag_passthrough(history, capacity_wh)
     groups: dict[str, dict[str, Any]] = {}
 
+    _MONTHS_LONG_FR = [
+        "", "Janvier", "Février", "Mars", "Avril", "Mai", "Juin",
+        "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre",
+    ]
+    _MONTHS_SHORT_FR = [
+        "", "janv.", "févr.", "mars", "avr.", "mai", "juin",
+        "juill.", "août", "sept.", "oct.", "nov.", "déc.",
+    ]
+
     for row in tagged:
         ts = row.get("ts")
         if ts is None:
@@ -754,16 +819,16 @@ def cost_breakdown(history: list[dict[str, Any]],
         if group_by == "week":
             iso_year, iso_week, _ = local_dt.isocalendar()
             key = f"{iso_year}-W{iso_week:02d}"
-            label = key
+            label = f"Semaine {iso_week:02d}, {iso_year}"
         elif group_by == "month":
             key = local_dt.strftime("%Y-%m")
-            label = local_dt.strftime("%B %Y")
+            label = f"{_MONTHS_LONG_FR[local_dt.month]} {local_dt.year}"
         elif group_by == "year":
             key = local_dt.strftime("%Y")
             label = key
         else:  # default "day"
             key = local_dt.strftime("%Y-%m-%d")
-            label = local_dt.strftime("%b %d, %Y")
+            label = f"{local_dt.day} {_MONTHS_SHORT_FR[local_dt.month]} {local_dt.year}"
 
         rate = rate_at(plan, float(ts), tz_offset_seconds)
         bat_out_wh = float(row.get("battery_out_wh") or 0.0)
@@ -814,7 +879,7 @@ def cost_breakdown(history: list[dict[str, Any]],
         if group_by == "week":
             min_d = datetime.fromtimestamp(g["min_ts"] + tz_offset_seconds, tz=timezone.utc)
             max_d = datetime.fromtimestamp(g["max_ts"] + tz_offset_seconds, tz=timezone.utc)
-            g["label"] = f"{key} ({min_d.strftime('%b %d')} – {max_d.strftime('%b %d')})"
+            g["label"] = f"{key} ({min_d.day} {_MONTHS_SHORT_FR[min_d.month]} – {max_d.day} {_MONTHS_SHORT_FR[max_d.month]})"
 
         grid_cost = round(g["grid_cost"], 2)
         baseline_cost = round(g["baseline_cost"], 2)

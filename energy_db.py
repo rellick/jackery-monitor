@@ -104,6 +104,8 @@ CREATE TABLE IF NOT EXISTS samples (
     outdoor_temp_c REAL,
     equipment_status INTEGER,
     state_json  TEXT,
+    metered_wh  REAL NOT NULL DEFAULT 0,
+    metered_w   INTEGER,
     sample_count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (device_sn, bucket)
 );
@@ -323,34 +325,34 @@ CREATE TABLE IF NOT EXISTS device_params (
 # panel + the AI advisor's per-device context automatically.
 DEVICE_PARAM_KEYS: dict[str, dict[str, Any]] = {
     "battery_capacity_wh": {
-        "label": "Battery capacity",
+        "label": "Capacité de la batterie",
         "unit": "Wh",
-        "description": "Total system capacity used by the SOC simulator.",
+        "description": "Capacité totale du système utilisée par le simulateur d'état de charge.",
     },
     "max_charge_w": {
-        "label": "Max AC charge rate",
+        "label": "Puissance max de charge CA",
         "unit": "W",
-        "description": "Peak wattage the device pulls from the wall when smart-charge engages.",
+        "description": "Puissance maximale tirée sur secteur lorsque la recharge intelligente s'active.",
     },
     "inverter_overhead_pct": {
-        "label": "Inverter overhead",
+        "label": "Pertes de conversion onduleur",
         "unit": "ratio",
-        "description": "Fraction of throughput lost as heat in DC→AC conversion. 0.10 (10%) is typical for modern LiFePO4 inverters.",
+        "description": "Fraction d'énergie dissipée lors de la conversion CC→CA (env. 0,10 soit 10 % sur un onduleur LiFePO4).",
     },
     "parasitic_w": {
-        "label": "Parasitic baseline",
+        "label": "Consommation de veille (BMS / onduleur)",
         "unit": "W",
-        "description": "Constant draw that doesn't scale with AC throughput — BMS, idle inverter, pack-balancing, DC-bus losses. 50W is typical for single-unit setups; multi-pack rigs commonly fit 200-500W.",
+        "description": "Consommation interne constante (BMS, onduleur au repos, Wi-Fi, équilibrage). Env. 50 W pour une unité seule; davantage avec blocs d'extension.",
     },
     "charge_efficiency": {
-        "label": "Charge efficiency",
+        "label": "Rendement de recharge",
         "unit": "ratio",
-        "description": "Stored Wh per input Wh. 0.85-0.95 is typical.",
+        "description": "Wh stockés par Wh reçu en entrée (typiquement 0,85 à 0,95).",
     },
     "solar_coefficient": {
-        "label": "Solar coefficient",
-        "unit": "W per W/m²",
-        "description": "Effective panel array size — fitted from observed solar vs irradiance.",
+        "label": "Coefficient solaire",
+        "unit": "W par W/m²",
+        "description": "Taille effective du champ solaire calibrée selon la production observée vs l'ensoleillement.",
     },
 }
 
@@ -430,6 +432,18 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                 c.execute("ALTER TABLE samples ADD COLUMN equipment_status INTEGER")
             if "state_json" not in existing:
                 c.execute("ALTER TABLE samples ADD COLUMN state_json TEXT")
+            if "metered_wh" not in existing:
+                c.execute("ALTER TABLE samples ADD COLUMN metered_wh REAL NOT NULL DEFAULT 0")
+                try:
+                    c.execute("UPDATE samples SET metered_wh = output_wh WHERE device_sn LIKE 'sinope_%' AND output_wh > 0")
+                except Exception:
+                    pass
+            if "metered_w" not in existing:
+                c.execute("ALTER TABLE samples ADD COLUMN metered_w INTEGER")
+                try:
+                    c.execute("UPDATE samples SET metered_w = last_output_w WHERE device_sn LIKE 'sinope_%' AND last_output_w > 0")
+                except Exception:
+                    pass
             # devices table: capacity override (added in v0.2.0+ for users with
             # extension batteries stacked on the 5000 Plus / etc.).
             existing_dev = {row[1] for row in c.execute(
@@ -677,19 +691,42 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
 
     def fan_runtime_summary(self, device_sn: str, hours: int = 1) -> dict[str, int]:
         """Return circulating and total blower fan run time in minutes over the last `hours` hours."""
-        since = int(time.time()) - max(1, int(hours)) * 3600
+        now = int(time.time())
+        window_sec = max(1, int(hours)) * 3600
+        since = now - window_sec
         with self._conn() as c:
-            circ = c.execute(
-                "SELECT COUNT(*) FROM samples WHERE device_sn = ? AND bucket >= ? AND equipment_status = 4",
+            rows = c.execute(
+                "SELECT bucket, equipment_status FROM samples WHERE device_sn = ? AND bucket >= ? ORDER BY bucket ASC",
                 (device_sn, since),
-            ).fetchone()[0]
-            total = c.execute(
-                "SELECT COUNT(*) FROM samples WHERE device_sn = ? AND bucket >= ? AND equipment_status IN (1, 2, 3, 4)",
-                (device_sn, since),
-            ).fetchone()[0]
+            ).fetchall()
+
+        if not rows:
+            return {
+                "circulating_min": 0,
+                "total_fan_min": 0,
+                "window_hours": int(hours),
+            }
+
+        circ_sec = 0
+        total_sec = 0
+        for i in range(len(rows)):
+            b, st = rows[i]
+            # Time interval represented by this sample
+            if i + 1 < len(rows):
+                dur = min(300, max(60, rows[i + 1][0] - b))
+            else:
+                elapsed = now - b
+                dur = min(300, max(60, elapsed if elapsed > 0 else 180))
+
+            if st == 4:
+                circ_sec += dur
+            if st in (1, 2, 3, 4):
+                total_sec += dur
+
+        max_min = int(hours) * 60
         return {
-            "circulating_min": int(circ or 0),
-            "total_fan_min": int(total or 0),
+            "circulating_min": min(max_min, round(circ_sec / 60)),
+            "total_fan_min": min(max_min, round(total_sec / 60)),
             "window_hours": int(hours),
         }
 
@@ -1088,6 +1125,193 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                 state_json=_json.dumps(state_dict, ensure_ascii=False),
             )
 
+    def record_airthings_sensor(
+        self,
+        device_sn: str,
+        ts: float,
+        norm_dev: dict[str, Any],
+    ) -> None:
+        """Record 1-minute time-series sample for an Airthings Radon & IAQ monitor.
+
+        Column mapping:
+          - battery_temp_c: radon_short_term_bq (Bq/m³)
+          - outdoor_temp_c: temp_c (°C)
+          - last_battery_pct: battery_pct (%)
+          - equipment_status: 0=good (<100 Bq/m³), 1=fair (100-199 Bq/m³), 2=high (>=200 Bq/m³)
+          - state_json: full IAQ sensor snapshot (radon ST/LT in Bq/m³ & pCi/L, CO2, VOC, humidity, temp, PM, pressure)
+        """
+        import json as _json
+
+        if not device_sn:
+            return
+        radon_st_bq = norm_dev.get("radon_short_term_bq")
+        radon_lt_bq = norm_dev.get("radon_long_term_bq")
+        radon_status = str(norm_dev.get("radon_status") or "good").lower()
+        eq_status = 2 if radon_status == "high" else (1 if radon_status == "fair" else 0)
+
+        bat_val = norm_dev.get("battery_pct")
+        bat_pct = int(round(float(bat_val))) if bat_val is not None else None
+
+        state_dict = {
+            "device_type": norm_dev.get("device_type"),
+            "location_id": norm_dev.get("location_id"),
+            "online": bool(norm_dev.get("online", True)),
+            "radon_short_term_bq": radon_st_bq,
+            "radon_long_term_bq": radon_lt_bq,
+            "radon_short_term_pci": norm_dev.get("radon_short_term_pci"),
+            "radon_long_term_pci": norm_dev.get("radon_long_term_pci"),
+            "radon_status": radon_status,
+            "temp_c": norm_dev.get("temp_c"),
+            "humidity_pct": norm_dev.get("humidity_pct"),
+            "co2_ppm": norm_dev.get("co2_ppm"),
+            "voc_ppb": norm_dev.get("voc_ppb"),
+            "pm1_ugm3": norm_dev.get("pm1_ugm3"),
+            "pm25_ugm3": norm_dev.get("pm25_ugm3"),
+            "pressure_hpa": norm_dev.get("pressure_hpa"),
+            "battery_pct": bat_pct,
+        }
+
+        self.record(
+            device_sn=device_sn,
+            ts=ts,
+            input_w=0.0,
+            output_w=0.0,
+            battery_pct=bat_pct,
+            solar_w=0.0,
+            ac_input_w=0.0,
+            battery_temp_c=float(radon_st_bq) if radon_st_bq is not None else None,
+            outdoor_temp_c=float(norm_dev["temp_c"]) if norm_dev.get("temp_c") is not None else None,
+            equipment_status=eq_status,
+            state_json=_json.dumps(state_dict, ensure_ascii=False),
+        )
+
+    def airthings_history(
+        self,
+        device_sn: str,
+        hours: int = 24,
+        step_s: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return historical time-series samples for an Airthings sensor over the last `hours` hours."""
+        import json as _json
+
+        hours = max(1, min(int(hours or 24), 24 * 90))
+        since = int(time.time()) - hours * 3600
+        if step_s is None:
+            step_s = 60 if hours <= 48 else (300 if hours <= 24 * 7 else 900)
+        else:
+            step_s = max(BUCKET_S, int(step_s))
+
+        with self._conn() as c:
+            rows = c.execute(
+                """SELECT (bucket / ?) * ? AS b,
+                          AVG(battery_temp_c) AS radon_st_bq,
+                          AVG(outdoor_temp_c) AS temp_c,
+                          MAX(equipment_status) AS eq_status,
+                          MAX(last_battery_pct) AS bat_pct,
+                          MAX(state_json) AS st_json,
+                          AVG(CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.humidity_pct') END) AS hum_pct,
+                          AVG(CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.radon_long_term_bq') END) AS radon_lt_bq,
+                          AVG(CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.co2_ppm') END) AS co2_ppm,
+                          AVG(CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.voc_ppb') END) AS voc_ppb,
+                          AVG(CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.pm25_ugm3') END) AS pm25_ugm3,
+                          AVG(CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.pressure_hpa') END) AS pressure_hpa
+                   FROM samples
+                   WHERE device_sn = ? AND bucket >= ?
+                   GROUP BY b
+                   ORDER BY b ASC""",
+                (step_s, step_s, device_sn, since),
+            ).fetchall()
+
+        points: list[dict[str, Any]] = []
+        for (
+            b,
+            radon_st,
+            temp_c,
+            eq_st,
+            bat_pct,
+            st_json,
+            hum_avg,
+            radon_lt_avg,
+            co2_avg,
+            voc_avg,
+            pm25_avg,
+            press_avg,
+        ) in rows:
+            extra: dict[str, Any] = {}
+            if st_json:
+                try:
+                    extra = _json.loads(st_json)
+                except Exception:
+                    extra = {}
+            r_st = round(float(radon_st), 1) if radon_st is not None else extra.get("radon_short_term_bq")
+            r_lt = (
+                round(float(radon_lt_avg), 1)
+                if radon_lt_avg is not None
+                else extra.get("radon_long_term_bq", r_st)
+            )
+            hum_val = (
+                round(float(hum_avg), 1)
+                if hum_avg is not None
+                else extra.get("humidity_pct")
+            )
+            points.append({
+                "ts": int(b),
+                "radon_short_term_bq": r_st,
+                "radon_long_term_bq": r_lt,
+                "radon_short_term_pci": round(float(r_st) / 37.0, 2) if r_st is not None else None,
+                "radon_long_term_pci": round(float(r_lt) / 37.0, 2) if r_lt is not None else None,
+                "temp_c": round(float(temp_c), 2) if temp_c is not None else extra.get("temp_c"),
+                "humidity_pct": hum_val,
+                "co2_ppm": round(float(co2_avg), 1) if co2_avg is not None else extra.get("co2_ppm"),
+                "voc_ppb": round(float(voc_avg), 1) if voc_avg is not None else extra.get("voc_ppb"),
+                "pm25_ugm3": round(float(pm25_avg), 1) if pm25_avg is not None else extra.get("pm25_ugm3"),
+                "pressure_hpa": round(float(press_avg), 1) if press_avg is not None else extra.get("pressure_hpa"),
+                "battery_pct": bat_pct if bat_pct is not None else extra.get("battery_pct"),
+                "equipment_status": int(eq_st or 0),
+            })
+        return points
+
+    def daikin_history(
+        self,
+        device_sn: str,
+        hours: int = 24,
+        bucket_s: int = 600,
+    ) -> list[dict[str, Any]]:
+        """Return time-bucketed Daikin thermostat history including indoor/outdoor temperatures and humidity."""
+        now_ts = int(time.time())
+        since = now_ts - max(1, int(hours)) * 3600
+        bucket_s = max(BUCKET_S, int(bucket_s))
+        with self._conn() as c:
+            rows = c.execute(
+                """SELECT (bucket / ?) * ? AS b,
+                          SUM(output_wh) AS out_wh,
+                          AVG(last_output_w) AS out_w,
+                          AVG(battery_temp_c) AS temp_c,
+                          AVG(outdoor_temp_c) AS outdoor_temp_c,
+                          MAX(equipment_status) AS eq_status,
+                          AVG(CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.hum_indoor') END) AS hum_in,
+                          AVG(CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.hum_outdoor') END) AS hum_out
+                   FROM samples
+                   WHERE device_sn = ? AND bucket >= ? AND bucket <= ?
+                   GROUP BY b
+                   ORDER BY b ASC""",
+                (bucket_s, bucket_s, device_sn, since, now_ts),
+            ).fetchall()
+
+        return [
+            {
+                "ts": int(r[0]),
+                "energy_wh": round(float(r[1] or 0.0), 2),
+                "power_w": int(round(float(r[2] or 0.0))),
+                "temp_c": round(float(r[3]), 1) if r[3] is not None else None,
+                "outdoor_temp_c": round(float(r[4]), 1) if r[4] is not None else None,
+                "equipment_status": int(r[5]) if r[5] is not None else None,
+                "hum_indoor": round(float(r[6]), 1) if r[6] is not None else None,
+                "hum_outdoor": round(float(r[7]), 1) if r[7] is not None else None,
+            }
+            for r in rows
+        ]
+
 
     def record_metered_hourly_consumption(
         self,
@@ -1104,25 +1328,31 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         wh = max(0.0, float(wh))
         wh_per_min = round(wh / 60.0, 4)
         avg_w = int(round(wh))
+        now_ts = int(time.time())
         base_ts = (int(period_start_ts) // 3600) * 3600
 
         with self._conn() as c:
             for minute in range(60):
                 bucket = base_ts + minute * 60
+                if bucket > now_ts:
+                    break
                 c.execute(
                     """INSERT INTO samples
                            (device_sn, bucket, input_wh, output_wh, solar_wh, ac_input_wh,
                             solar_charge_diverted_wh,
                             last_input_w, last_output_w, last_solar_w, last_ac_input_w,
-                            last_battery_pct, battery_temp_c, outdoor_temp_c, equipment_status, sample_count)
-                       VALUES (?, ?, 0.0, ?, 0.0, 0.0, 0.0, 0, ?, 0, 0, NULL, ?, NULL, NULL, 1)
+                            last_battery_pct, battery_temp_c, outdoor_temp_c, equipment_status,
+                            metered_wh, metered_w, sample_count)
+                       VALUES (?, ?, 0.0, ?, 0.0, 0.0, 0.0, 0, ?, 0, 0, NULL, ?, NULL, NULL, ?, ?, 1)
                        ON CONFLICT(device_sn, bucket) DO UPDATE SET
-                         output_wh = excluded.output_wh,
-                         last_output_w = excluded.last_output_w,
-                         battery_temp_c = COALESCE(excluded.battery_temp_c, battery_temp_c),
+                         output_wh = CASE WHEN output_wh == 0.0 THEN excluded.output_wh ELSE output_wh END,
+                         last_output_w = CASE WHEN last_output_w IS NULL OR last_output_w == 0 THEN excluded.last_output_w ELSE last_output_w END,
+                         metered_wh = excluded.metered_wh,
+                         metered_w = excluded.metered_w,
+                         battery_temp_c = COALESCE(battery_temp_c, excluded.battery_temp_c),
                          sample_count = MAX(sample_count, 1)
                     """,
-                    (device_sn, bucket, wh_per_min, avg_w, water_temp_c),
+                    (device_sn, bucket, wh_per_min, avg_w, water_temp_c, wh_per_min, avg_w),
                 )
 
     def record_metered_daily_consumption(
@@ -1139,21 +1369,25 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         wh = max(0.0, float(wh))
         wh_per_min = round(wh / 1440.0, 4)
         avg_w = int(round(wh / 24.0))
+        now_ts = int(time.time())
         base_ts = (int(day_start_ts) // 86400) * 86400
 
         with self._conn() as c:
             for minute in range(1440):
                 bucket = base_ts + minute * 60
+                if bucket > now_ts:
+                    break
                 c.execute(
                     """INSERT INTO samples
                            (device_sn, bucket, input_wh, output_wh, solar_wh, ac_input_wh,
                             solar_charge_diverted_wh,
                             last_input_w, last_output_w, last_solar_w, last_ac_input_w,
-                            last_battery_pct, battery_temp_c, outdoor_temp_c, equipment_status, sample_count)
-                       VALUES (?, ?, 0.0, ?, 0.0, 0.0, 0.0, 0, ?, 0, 0, NULL, NULL, NULL, NULL, 1)
+                            last_battery_pct, battery_temp_c, outdoor_temp_c, equipment_status,
+                            metered_wh, metered_w, sample_count)
+                       VALUES (?, ?, 0.0, ?, 0.0, 0.0, 0.0, 0, ?, 0, 0, NULL, NULL, NULL, NULL, ?, ?, 1)
                        ON CONFLICT(device_sn, bucket) DO NOTHING
                     """,
-                    (device_sn, bucket, wh_per_min, avg_w),
+                    (device_sn, bucket, wh_per_min, avg_w, wh_per_min, avg_w),
                 )
 
     def delete_device_samples(
@@ -1216,7 +1450,8 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
           - controller_w: power in watts from controllers / non-thermostats
           - dev_count: number of reporting devices
         """
-        since = int(time.time()) - hours * 3600
+        now_ts = int(time.time())
+        since = now_ts - hours * 3600
         bucket_s = max(60, int(bucket_s))
         with self._conn() as c:
             if location_id and location_id.lower() != "all":
@@ -1234,10 +1469,10 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                        JOIN devices d ON s.device_sn = d.device_sn
                        WHERE LOWER(d.location_id) = LOWER(?)
                          AND (d.brand = ? OR ? IS NULL)
-                         AND s.bucket >= ?
+                         AND s.bucket >= ? AND s.bucket <= ?
                        GROUP BY b
                        ORDER BY b ASC""",
-                    (bucket_s, bucket_s, location_id, brand, brand, since)
+                    (bucket_s, bucket_s, location_id, brand, brand, since, now_ts)
                 ).fetchall()
             else:
                 rows = c.execute(
@@ -1253,10 +1488,10 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                        FROM samples s
                        JOIN devices d ON s.device_sn = d.device_sn
                        WHERE (d.brand = ? OR ? IS NULL)
-                         AND s.bucket >= ?
+                         AND s.bucket >= ? AND s.bucket <= ?
                        GROUP BY b
                        ORDER BY b ASC""",
-                    (bucket_s, bucket_s, brand, brand, since)
+                    (bucket_s, bucket_s, brand, brand, since, now_ts)
                 ).fetchall()
 
         out = []
@@ -2088,7 +2323,8 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         instead. Single-unit devices and back-compat callers (no
         capacity hints) keep the prior behavior; `system_soc` is
         omitted from those rows."""
-        since = int(time.time()) - hours * 3600
+        now_ts = int(time.time())
+        since = now_ts - hours * 3600
         bucket_s = max(BUCKET_S, int(bucket_s))
         with self._conn() as c:
             rows = c.execute(
@@ -2106,12 +2342,14 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                            AVG(battery_temp_c) AS temp_c,
                            AVG(outdoor_temp_c) AS outdoor_temp_c,
                            MAX(equipment_status) AS equipment_status,
-                           MAX(state_json) AS state_json
+                           MAX(state_json) AS state_json,
+                           SUM(metered_wh) AS metered_wh,
+                           AVG(metered_w) AS metered_w
                     FROM samples
-                    WHERE device_sn = ? AND bucket >= ?
+                    WHERE device_sn = ? AND bucket >= ? AND bucket <= ?
                     GROUP BY b
                     ORDER BY b""",
-                (bucket_s, bucket_s, device_sn, since),
+                (bucket_s, bucket_s, device_sn, since, now_ts),
             ).fetchall()
             # Bulk-fetch pack snapshots covering the bucket range when
             # capacity hints permit a system-SOC computation. The same
@@ -2172,7 +2410,9 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                    "battery_temp_c": round(r[11], 1) if r[11] is not None else None,
                    "outdoor_temp_c": round(r[12], 1) if r[12] is not None else None,
                    "equipment_status": int(r[13]) if r[13] is not None else None,
-                   "state_json": r[14] if len(r) > 14 and r[14] is not None else None}
+                   "state_json": r[14] if len(r) > 14 and r[14] is not None else None,
+                   "metered_wh": round(r[15], 2) if len(r) > 15 and r[15] is not None else 0.0,
+                   "metered_w": int(round(r[16])) if len(r) > 16 and r[16] is not None else 0}
             if ts_sorted and row["battery_pct"] is not None:
                 row["system_soc"] = _capacity_weighted_soc(
                     float(row["battery_pct"]), int(row["ts"]),

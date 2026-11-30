@@ -581,13 +581,14 @@ class HiloClient:
         self,
         location_id: str,
         hilo_loc_id: int | str,
+        loc_hilo_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch Hilo Défi (peak demand challenge) events for a location."""
         norm_id = location_id.strip().lower()
         token = await self.get_valid_token(norm_id)
 
+        events: list[dict[str, Any]] = []
         url = API_CHALLENGE_EVENTS_URL.format(loc_id=hilo_loc_id)
-        # Note: Pyhilo avoids Ocp-Apim-Subscription-Key on challenge endpoint to prevent 401
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json; charset=utf-8",
@@ -597,18 +598,43 @@ class HiloClient:
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             try:
                 res = await client.get(url, headers=headers)
-                if res.status_code == 404:
-                    return []
-                res.raise_for_status()
-                data = res.json()
-                if isinstance(data, list):
-                    return data
-                if isinstance(data, dict):
-                    return [data]
-                return []
+                if res.status_code == 200:
+                    data = res.json()
+                    if isinstance(data, list):
+                        events = data
+                    elif isinstance(data, dict):
+                        events = [data]
             except Exception as e:
-                log.debug("Failed to fetch Hilo challenges for %s (%s): %s", norm_id, hilo_loc_id, e)
-                return []
+                log.debug("Active events endpoint check for %s: %s", norm_id, e)
+
+            # If no active challenge returned and loc_hilo_id is present, query season events
+            if not events and loc_hilo_id:
+                try:
+                    summary_url = f"https://{API_HOSTNAME}/challenge/v1/api/Locations/{loc_hilo_id}/seasonssummary"
+                    s_res = await client.get(summary_url, headers=self._api_headers(token))
+                    if s_res.status_code == 200:
+                        seasons = s_res.json()
+                        if isinstance(seasons, list) and seasons:
+                            for s_info in seasons:
+                                season_yr = s_info.get("season")
+                                r_plan = s_info.get("ratePlan")
+                                p_id = s_info.get("periodId")
+                                if season_yr and r_plan and p_id:
+                                    s_events_url = (
+                                        f"https://{API_HOSTNAME}/challenge/v1/api/Locations/{loc_hilo_id}"
+                                        f"/rates/{r_plan}/seasons/{season_yr}/events?periodId={p_id}"
+                                    )
+                                    ev_res = await client.get(s_events_url, headers=self._api_headers(token))
+                                    if ev_res.status_code == 200:
+                                        s_data = ev_res.json()
+                                        s_events = s_data.get("events") if isinstance(s_data, dict) else s_data
+                                        if isinstance(s_events, list) and s_events:
+                                            events.extend(s_events)
+                                            break
+                except Exception as e:
+                    log.debug("Season events fetch failed for %s (%s): %s", norm_id, loc_hilo_id, e)
+
+        return events
 
     async def poll_location(self, location_id: str, force: bool = False) -> dict[str, Any]:
         """
@@ -663,7 +689,7 @@ class HiloClient:
 
             raw_challenges: list[dict[str, Any]] = []
             if hilo_numeric_id:
-                raw_challenges = await self.get_challenges(norm_id, hilo_numeric_id)
+                raw_challenges = await self.get_challenges(norm_id, hilo_numeric_id, loc_hilo_id=loc_hilo_id)
 
             normalized_meters: list[dict[str, Any]] = []
             normalized_devices: list[dict[str, Any]] = []
@@ -745,23 +771,90 @@ class HiloClient:
                 current_wh = float(consumption.get("currentWh") or 0.0)
                 reward_val = float(ev.get("reward") or 0.0)
 
+                period = (ev.get("period") or "").upper()
+                red_start = phases.get("reductionStartDateUTC")
+                red_end = phases.get("reductionEndDateUTC")
+                pre_start = phases.get("preheatStartDateUTC")
+                pre_end = phases.get("preheatEndDateUTC")
+                rec_start = phases.get("recoveryStartDateUTC")
+                rec_end = phases.get("recoveryEndDateUTC")
+
+                # When events come from /rates/Flex/seasons/{season}/events, `phases` is absent
+                # and `startDateUtc` is the anchor/preheat start (01:00 local for AM, 14:00 local for PM).
+                # Derive exact Hydro-Québec / Hilo phase windows in America/Toronto local time:
+                #   AM: preheat 04:00-06:00, reduction 06:00-10:00, recovery 10:00-11:00
+                #   PM: preheat 14:00-16:00, reduction 16:00-20:00, recovery 20:00-21:00
+                raw_start_utc = ev.get("startDateUtc")
+                if not red_start and raw_start_utc:
+                    try:
+                        from datetime import datetime, timezone
+                        from zoneinfo import ZoneInfo
+                        hq_tz = ZoneInfo("America/Toronto")
+                        dt_utc = datetime.fromisoformat(str(raw_start_utc).replace("Z", "+00:00"))
+                        dt_local = dt_utc.astimezone(hq_tz)
+                        ld = dt_local.date()
+                        if period == "PM":
+                            p_s = datetime(ld.year, ld.month, ld.day, 14, 0, 0, tzinfo=hq_tz)
+                            p_e = datetime(ld.year, ld.month, ld.day, 16, 0, 0, tzinfo=hq_tz)
+                            r_s = p_e
+                            r_e = datetime(ld.year, ld.month, ld.day, 20, 0, 0, tzinfo=hq_tz)
+                            rc_s = r_e
+                            rc_e = datetime(ld.year, ld.month, ld.day, 21, 0, 0, tzinfo=hq_tz)
+                        else:
+                            p_s = datetime(ld.year, ld.month, ld.day, 4, 0, 0, tzinfo=hq_tz)
+                            p_e = datetime(ld.year, ld.month, ld.day, 6, 0, 0, tzinfo=hq_tz)
+                            r_s = p_e
+                            r_e = datetime(ld.year, ld.month, ld.day, 10, 0, 0, tzinfo=hq_tz)
+                            rc_s = r_e
+                            rc_e = datetime(ld.year, ld.month, ld.day, 11, 0, 0, tzinfo=hq_tz)
+                        pre_start = pre_start or p_s.astimezone(timezone.utc).isoformat()
+                        pre_end = pre_end or p_e.astimezone(timezone.utc).isoformat()
+                        red_start = r_s.astimezone(timezone.utc).isoformat()
+                        red_end = red_end or r_e.astimezone(timezone.utc).isoformat()
+                        rec_start = rec_start or rc_s.astimezone(timezone.utc).isoformat()
+                        rec_end = rec_end or rc_e.astimezone(timezone.utc).isoformat()
+                    except Exception:
+                        red_start = raw_start_utc
+
+                progress_val = ev.get("progress")
+                if not progress_val and red_start:
+                    try:
+                        from datetime import datetime
+                        r_s_ts = datetime.fromisoformat(str(red_start).replace("Z", "+00:00")).timestamp()
+                        r_e_ts = (
+                            datetime.fromisoformat(str(red_end).replace("Z", "+00:00")).timestamp()
+                            if red_end else (r_s_ts + 4 * 3600)
+                        )
+                        if now < r_s_ts:
+                            progress_val = "scheduled"
+                        elif now < r_e_ts:
+                            progress_val = "inProgress"
+                        else:
+                            progress_val = "completed"
+                    except Exception:
+                        progress_val = "completed"
+                elif not progress_val:
+                    progress_val = "unknown"
+
                 ch_record = {
                     "location_id": norm_id,
                     "location_name": loc_title,
                     "event_id": ev.get("id"),
-                    "period": (ev.get("period") or "").upper(),
-                    "progress": ev.get("progress") or "unknown",
+                    "period": period,
+                    "progress": progress_val,
                     "is_participating": bool(ev.get("isParticipating", True)),
                     "mode": params.get("mode", "standard"),
-                    "preheat_start": phases.get("preheatStartDateUTC"),
-                    "preheat_end": phases.get("preheatEndDateUTC"),
-                    "reduction_start": phases.get("reductionStartDateUTC"),
-                    "reduction_end": phases.get("reductionEndDateUTC"),
-                    "recovery_start": phases.get("recoveryStartDateUTC"),
-                    "recovery_end": phases.get("recoveryEndDateUTC"),
+                    "preheat_start": pre_start,
+                    "preheat_end": pre_end,
+                    "reduction_start": red_start,
+                    "reduction_end": red_end,
+                    "recovery_start": rec_start,
+                    "recovery_end": rec_end,
                     "baseline_kwh": round(baseline_wh / 1000.0, 2),
                     "current_kwh": round(current_wh / 1000.0, 2),
                     "reward": reward_val,
+                    "reduction_percent": ev.get("reductionPercent"),
+                    "reduction_status": ev.get("reductionStatus"),
                 }
                 normalized_challenges.append(ch_record)
 

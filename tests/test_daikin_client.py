@@ -222,6 +222,25 @@ async def test_daikin_set_schedule_and_fan():
         assert fan_res["ok"] is True
         assert client._cached_devices["dev1"]["fan_circulate"] == 1
         assert client._cached_devices["dev1"]["fan_circulate_speed"] == 2
+        assert client._cached_devices["dev1"]["fan_circulate_duration_min"] == 60
+
+        # Test hourly circulation interval (e.g. 30 min/h -> code 3, fanCirculate=2) + schedule window
+        fan_res2 = await client.set_fan(
+            "dev1",
+            fan_circulate=2,
+            fan_circulate_speed=1,
+            fan_circulate_duration_min=30,
+            fan_circulate_start="07:00",
+            fan_circulate_stop="22:00",
+        )
+        assert fan_res2["ok"] is True
+        assert client._cached_devices["dev1"]["fan_circulate"] == 2
+        assert client._cached_devices["dev1"]["fan_circulate_duration"] == 3
+        assert client._cached_devices["dev1"]["fan_circulate_duration_min"] == 30
+        assert client._cached_devices["dev1"]["fan_circulate_start_slot"] == 28
+        assert client._cached_devices["dev1"]["fan_circulate_stop_slot"] == 88
+        assert client._cached_devices["dev1"]["fan_circulate_start_time"] == "07:00"
+        assert client._cached_devices["dev1"]["fan_circulate_stop_time"] == "22:00"
 
 
 @pytest.mark.asyncio
@@ -255,7 +274,7 @@ async def test_daikin_air_clean_start_and_stop():
         set_fan_mock.reset_mock()
         stop_res = await client.stop_air_clean("dev1", revert_fan=True)
         assert stop_res["active"] is False
-        set_fan_mock.assert_called_with("dev1", 0, 0)
+        set_fan_mock.assert_called_with("dev1", 0, 0, fan_circulate_duration=0)
 
         # 4. State is now inactive
         st2 = client.get_air_clean_state("dev1")
@@ -270,6 +289,7 @@ async def test_daikin_air_clean_persistence_and_init():
         "id": "dev1",
         "fan_circulate": 2,
         "fan_circulate_speed": 1,
+        "fan_circulate_duration": 3,
     }
 
     with patch.object(client1, "set_fan", new=AsyncMock(return_value={"ok": True})):
@@ -284,6 +304,7 @@ async def test_daikin_air_clean_persistence_and_init():
     assert st["active"] is True
     assert st["previous_fan_circulate"] == 2
     assert st["previous_fan_circulate_speed"] == 1
+    assert st["previous_fan_circulate_duration"] == 3
 
     # Now simulate expiration while offline
     client2._air_clean_jobs["dev1"]["expires_at"] = time.time() - 10
@@ -294,7 +315,7 @@ async def test_daikin_air_clean_persistence_and_init():
     with patch.object(client3, "set_fan", new=revert_mock):
         await client3.init_air_clean()
         # Verify it reverted the expired job
-        revert_mock.assert_called_with("dev1", 2, 1)
+        revert_mock.assert_called_with("dev1", 2, 1, fan_circulate_duration=3)
         assert client3.get_air_clean_state("dev1")["active"] is False
 
 
@@ -337,4 +358,4 @@ async def test_daikin_air_clean_timer_expiration():
         # Wait for timer worker to fire and revert
         await asyncio.sleep(0.12)
         assert client.get_air_clean_state("dev1")["active"] is False
-        set_fan_mock.assert_called_with("dev1", 0, 2)
+        set_fan_mock.assert_called_with("dev1", 0, 2, fan_circulate_duration=0)

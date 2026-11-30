@@ -114,26 +114,26 @@ def install(app: FastAPI, web_dir: Path,
     async def api_auth_setup(body: dict, response: Response):
         """One-time bootstrap: create the admin user if none exists yet."""
         if auth.has_user():
-            raise HTTPException(403, "already set up")
+            raise HTTPException(403, "Le compte administrateur est déjà configuré.")
         username = ((body or {}).get("username") or "").strip()
         password = (body or {}).get("password") or ""
         if not username or len(password) < 6:
-            raise HTTPException(400, "username and password (>=6 chars) required")
+            raise HTTPException(400, "Nom d'utilisateur et mot de passe (6 caractères min.) requis.")
         if not auth.save_user(username, password):
-            raise HTTPException(500, "failed to save user")
+            raise HTTPException(500, "Impossible d'enregistrer le compte utilisateur.")
         _set_session_cookie(response, username)
         return {"ok": True, "username": username}
 
     @app.post("/api/auth/login")
     async def api_auth_login(body: dict, response: Response):
         if not auth.has_user():
-            raise HTTPException(403, "setup required")
+            raise HTTPException(403, "Configuration initiale requise.")
         username = ((body or {}).get("username") or "").strip()
         password = (body or {}).get("password") or ""
         user = auth.load_user()
         if not user or username != user.get("username") or \
            not auth.verify_password(password, user.get("password_hash", "")):
-            raise HTTPException(401, "invalid credentials")
+            raise HTTPException(401, "Nom d'utilisateur ou mot de passe incorrect.")
         _set_session_cookie(response, username)
         return {"ok": True, "username": username}
 
@@ -156,15 +156,15 @@ def install(app: FastAPI, web_dir: Path,
             raise HTTPException(401, "auth_required")
         user = auth.load_user()
         if not user:
-            raise HTTPException(500, "no user")
+            raise HTTPException(500, "Aucun compte utilisateur trouvé.")
         current = (body or {}).get("current") or ""
         new = (body or {}).get("new") or ""
         if not auth.verify_password(current, user.get("password_hash", "")):
-            raise HTTPException(401, "current password is wrong")
+            raise HTTPException(401, "Le mot de passe actuel est incorrect.")
         if len(new) < 6:
-            raise HTTPException(400, "new password too short (>=6 chars)")
+            raise HTTPException(400, "Le nouveau mot de passe doit contenir au moins 6 caractères.")
         if not auth.save_user(user["username"], new):
-            raise HTTPException(500, "failed to save")
+            raise HTTPException(500, "Impossible d'enregistrer le nouveau mot de passe.")
         return {"ok": True}
 
     @app.get("/login")
