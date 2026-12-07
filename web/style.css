@@ -5533,6 +5533,12 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   border: 1px solid rgba(20, 184, 166, 0.35);
 }
 
+.midea-badge.standby {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.30);
+}
+
 .midea-badge.defrosting {
   background: rgba(245, 158, 11, 0.15);
   color: #fbbf24;

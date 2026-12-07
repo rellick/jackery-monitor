@@ -754,14 +754,15 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         equipment_status mapping:
           0 = off
           1 = dehumidifying (compressor running)
-          2 = fan_only
+          2 = standby (powered on, humidity setpoint reached; compressor & fan stopped)
           3 = defrosting
           4 = tank_full
         """
         status_map = {
             "off": 0,
             "dehumidifying": 1,
-            "fan_only": 2,
+            "standby": 2,
+            "fan_only": 2,  # Legacy alias preserved for backward compatibility
             "defrosting": 3,
             "tank_full": 4,
         }
@@ -769,7 +770,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         if eq_status == 1:
             power_w = 430.0 if int(fan_speed or 40) >= 70 else 380.0
         elif eq_status == 2:
-            power_w = 48.0 if int(fan_speed or 40) >= 70 else 35.0
+            power_w = 2.0
         elif eq_status == 3:
             power_w = 38.0
         else:
@@ -809,6 +810,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         return {
             "window_hours": int(hours),
             "compressor_min": counts[1],
+            "standby_min": counts[2],
             "fan_only_min": counts[2],
             "defrost_min": counts[3],
             "off_min": counts[0] + counts[4],

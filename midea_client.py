@@ -217,7 +217,13 @@ def _compute_operational_status(
     current_humidity: float,
     target_humidity: int,
 ) -> tuple[str, bool, bool]:
-    """Return (operational_status, compressor_running, fan_only)."""
+    """Return (operational_status, compressor_running, fan_only).
+
+    On Danby / Midea 0xA1 dehumidifiers in Normal mode, once current_humidity
+    reaches or drops below target_humidity, both the compressor and the fan
+    shut off and the unit enters silent standby. Only defrosting runs the fan
+    without the compressor.
+    """
     if not power:
         return "off", False, False
     if tank_full:
@@ -228,7 +234,7 @@ def _compute_operational_status(
         return "dehumidifying", True, False
     if current_humidity > target_humidity:
         return "dehumidifying", True, False
-    return "fan_only", False, True
+    return "standby", False, False
 
 
 class MideaClient:
@@ -409,6 +415,7 @@ class MideaClient:
                 "power": power,
                 "compressor_running": compressor_running,
                 "fan_only": fan_only,
+                "standby": op_status == "standby",
                 "operational_status": op_status,
                 "current_humidity": current_humidity,
                 "target_humidity": target_humidity,
@@ -518,6 +525,7 @@ class MideaClient:
                 d["operational_status"] = op_status
                 d["compressor_running"] = comp_running
                 d["fan_only"] = fan_only
+                d["standby"] = op_status == "standby"
                 d["updated_at"] = time.time()
                 return dict(d)
 

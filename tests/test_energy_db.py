@@ -382,10 +382,10 @@ def test_record_dehumidifier_and_summary(db):
         t = start + i * 60
         db.record_dehumidifier(sn, t, current_humidity=55, target_humidity=45, operational_status="dehumidifying", temp_c=21.0, fan_speed=40)
 
-    # 10 minutes fan only (status="fan_only", eq_status=2)
+    # 10 minutes standby (target met -> compressor & fan off, status="standby", eq_status=2)
     for i in range(10, 20):
         t = start + i * 60
-        db.record_dehumidifier(sn, t, current_humidity=42, target_humidity=45, operational_status="fan_only", temp_c=21.2, fan_speed=40)
+        db.record_dehumidifier(sn, t, current_humidity=42, target_humidity=45, operational_status="standby", temp_c=21.2, fan_speed=80)
 
     # 10 minutes off (status="off", eq_status=0)
     for i in range(20, 30):
@@ -394,10 +394,30 @@ def test_record_dehumidifier_and_summary(db):
 
     summary = db.dehumidifier_runtime_summary(sn, hours=1)
     assert summary["compressor_min"] == 10
+    assert summary["standby_min"] == 10
     assert summary["fan_only_min"] == 10
     assert summary["off_min"] == 10
     assert summary["window_hours"] == 1
     assert summary["energy_kwh"] > 0
+
+    with db._conn() as c:
+        standby_rows = c.execute(
+            "SELECT last_output_w FROM samples WHERE device_sn = ? AND equipment_status = 2",
+            (sn,),
+        ).fetchall()
+    assert len(standby_rows) == 10
+    assert all(r[0] == pytest.approx(2.0) for r in standby_rows)
+
+    # Legacy alias "fan_only" should also map to standby (eq_status=2, 2.0 W)
+    legacy_ts = start + 30 * 60
+    db.record_dehumidifier(sn, legacy_ts, current_humidity=42, target_humidity=45, operational_status="fan_only", temp_c=21.2, fan_speed=40)
+    with db._conn() as c:
+        legacy_row = c.execute(
+            "SELECT equipment_status, last_output_w FROM samples WHERE device_sn = ? AND bucket = ?",
+            (sn, legacy_ts // 60 * 60),
+        ).fetchone()
+    assert legacy_row[0] == 2
+    assert legacy_row[1] == pytest.approx(2.0)
 
 
 def test_record_thinq_appliance_cooking_and_subzones(db):

@@ -11690,7 +11690,7 @@ function drawMideaDeviceChart(devId, hist, hours, summary) {
     if (st === 1) {
       fillColor = 'rgba(14, 165, 233, 0.22)';
     } else if (st === 2) {
-      fillColor = 'rgba(20, 184, 166, 0.18)';
+      fillColor = 'rgba(148, 163, 184, 0.14)';
     } else if (st === 3) {
       fillColor = 'rgba(245, 158, 11, 0.20)';
     } else if (st === 4) {
@@ -11760,7 +11760,7 @@ function drawMideaDeviceChart(devId, hist, hours, summary) {
   const statusLabels = {
     0: 'Arrêt',
     1: '💧 Déshumidification (Compresseur actif)',
-    2: '🌪️ Ventilation seule',
+    2: '💤 En veille (consigne atteinte)',
     3: '❄️ Dégivrage',
     4: '⚠️ Bac plein',
   };
@@ -11827,7 +11827,7 @@ function updateMideaRuntimeChips(devId, summary) {
 
   if (!summary) return;
   const compMin = summary.compressor_min || 0;
-  const fanMin = summary.fan_only_min || 0;
+  const standbyMin = summary.standby_min ?? summary.fan_only_min ?? 0;
   const offMin = summary.off_min || 0;
   const kwh = summary.energy_kwh != null ? summary.energy_kwh : 0;
 
@@ -11838,7 +11838,7 @@ function updateMideaRuntimeChips(devId, summary) {
   };
 
   if (compEl) compEl.textContent = fmtMin(compMin);
-  if (fanEl) fanEl.textContent = fmtMin(fanMin);
+  if (fanEl) fanEl.textContent = fmtMin(standbyMin);
   if (offEl) offEl.textContent = fmtMin(offMin);
   if (kwhEl) kwhEl.textContent = `${kwh.toFixed(2)} kWh`;
 }
@@ -12229,7 +12229,7 @@ function updateMideaCardInPlace(card, d, allLocations) {
     } else if (d.compressor_running) {
       statusBadgeHtml = '<span class="midea-badge dehumidifying"><span class="midea-water-pulse">💧</span> Compresseur actif</span>';
     } else {
-      statusBadgeHtml = '<span class="midea-badge fan-only"><span class="midea-fan-spin">🌪️</span> Ventilation seule</span>';
+      statusBadgeHtml = '<span class="midea-badge standby">💤 En veille</span>';
     }
     statusContainer.innerHTML = statusBadgeHtml;
   }
@@ -12262,7 +12262,7 @@ function updateMideaCardInPlace(card, d, allLocations) {
     } else if (curHum > targetHum) {
       targetSubtext = `${curHum} % > ${targetHum} % — Compresseur actif`;
     } else {
-      targetSubtext = `${curHum} % ≤ ${targetHum} % — Consigne atteinte`;
+      targetSubtext = `${curHum} % ≤ ${targetHum} % — Consigne atteinte (en veille)`;
     }
     tgtSubEl.textContent = targetSubtext;
   }
@@ -12357,24 +12357,29 @@ async function renderMideaTab(force = false) {
   const tankStatusEl = $('midea-kpi-tanks-status');
   const tankSubEl = $('midea-kpi-tanks-sub');
 
-  const runningCount = filtered.filter(d => d.power).length;
-  const compressorCount = filtered.filter(d => d.power && d.compressor_running).length;
-  const fanOnlyCount = filtered.filter(d => d.power && !d.compressor_running && !d.tank_full).length;
+  const compressorCount = filtered.filter(d => d.power && d.compressor_running && !d.tank_full).length;
+  const defrostCount = filtered.filter(d => d.power && d.defrosting && !d.tank_full).length;
+  const standbyCount = filtered.filter(d => d.power && !d.compressor_running && !d.defrosting && !d.tank_full).length;
+  const activeCount = compressorCount + defrostCount;
   const tanksFull = filtered.filter(d => d.tank_full).length;
   const hums = filtered.map(d => d.current_humidity).filter(h => h > 0);
   const avgHum = hums.length ? Math.round(hums.reduce((a, b) => a + b, 0) / hums.length) : null;
 
   if (totalEl) totalEl.textContent = String(filtered.length);
-  if (activeEl) activeEl.textContent = String(runningCount);
+  if (activeEl) activeEl.textContent = String(activeCount);
   if (activeSubEl) {
-    if (runningCount === 0) {
+    if (activeCount === 0 && standbyCount === 0) {
       activeSubEl.textContent = 'Tous à l\'arrêt';
-    } else if (compressorCount > 0 && fanOnlyCount > 0) {
-      activeSubEl.textContent = `${compressorCount} compresseur · ${fanOnlyCount} ventilation`;
-    } else if (compressorCount > 0) {
+    } else if (activeCount === 0 && standbyCount > 0) {
+      activeSubEl.textContent = `${standbyCount} en veille (consigne atteinte)`;
+    } else if (compressorCount > 0 && defrostCount === 0 && standbyCount === 0) {
       activeSubEl.textContent = `${compressorCount} compresseur${compressorCount > 1 ? 's' : ''} actif${compressorCount > 1 ? 's' : ''}`;
     } else {
-      activeSubEl.textContent = `${fanOnlyCount} en ventilation seule`;
+      const parts = [];
+      if (compressorCount > 0) parts.push(`${compressorCount} compresseur${compressorCount > 1 ? 's' : ''}`);
+      if (defrostCount > 0) parts.push(`${defrostCount} dégivrage`);
+      if (standbyCount > 0) parts.push(`${standbyCount} en veille`);
+      activeSubEl.textContent = parts.join(' · ');
     }
   }
   if (avgHumEl) avgHumEl.textContent = avgHum !== null ? `${avgHum} %` : '—';
@@ -12430,6 +12435,7 @@ async function renderMideaTab(force = false) {
       pwr: d.power,
       cr: d.compressor_running,
       fo: d.fan_only,
+      sb: d.standby,
       st: d.operational_status,
       hum: d.current_humidity,
       tgt: d.target_humidity,
@@ -12494,7 +12500,7 @@ async function renderMideaTab(force = false) {
     } else if (d.compressor_running) {
       statusBadgeHtml = '<span class="midea-badge dehumidifying"><span class="midea-water-pulse">💧</span> Compresseur actif</span>';
     } else {
-      statusBadgeHtml = '<span class="midea-badge fan-only"><span class="midea-fan-spin">🌪️</span> Ventilation seule</span>';
+      statusBadgeHtml = '<span class="midea-badge standby">💤 En veille</span>';
     }
 
     let targetSubtext = 'Humidité sous contrôle';
@@ -12509,7 +12515,7 @@ async function renderMideaTab(force = false) {
     } else if (curHum > targetHum) {
       targetSubtext = `${curHum} % > ${targetHum} % — Compresseur actif`;
     } else {
-      targetSubtext = `${curHum} % ≤ ${targetHum} % — Consigne atteinte`;
+      targetSubtext = `${curHum} % ≤ ${targetHum} % — Consigne atteinte (en veille)`;
     }
 
     const locOptions = allLocations.map(l =>
@@ -12613,7 +12619,7 @@ async function renderMideaTab(force = false) {
           <div id="midea-hist-body-${escapeHtml(d.device_id)}" style="${isHistOpen ? 'display:block;' : 'display:none;'}">
             <div class="midea-runtime-chips">
               <span class="midea-chip midea-chip-blue" title="Durée compresseur actif">💧 Compresseur : <b id="midea-rt-comp-${escapeHtml(d.device_id)}">—</b></span>
-              <span class="midea-chip midea-chip-teal" title="Durée ventilation seule">🌪️ Ventilation : <b id="midea-rt-fan-${escapeHtml(d.device_id)}">—</b></span>
+              <span class="midea-chip midea-chip-slate" title="Durée en veille (consigne atteinte)">💤 En veille : <b id="midea-rt-fan-${escapeHtml(d.device_id)}">—</b></span>
               <span class="midea-chip midea-chip-slate" title="Durée à l'arrêt">⏹️ Arrêt : <b id="midea-rt-off-${escapeHtml(d.device_id)}">—</b></span>
               <span class="midea-chip midea-chip-green" title="Énergie électrique estimée consommée">⚡ Énergie : <b id="midea-rt-kwh-${escapeHtml(d.device_id)}">—</b></span>
             </div>
@@ -12622,7 +12628,7 @@ async function renderMideaTab(force = false) {
               <canvas id="chart-midea-dev-${escapeHtml(d.device_id)}" class="midea-chart"></canvas>
               <div class="midea-chart-legend">
                 <span class="midea-chart-legend-item"><span style="display:inline-block; width:10px; height:10px; background:rgba(14, 165, 233, 0.45); border-radius:2px;"></span> Compresseur</span>
-                <span class="midea-chart-legend-item"><span style="display:inline-block; width:10px; height:10px; background:rgba(20, 184, 166, 0.45); border-radius:2px;"></span> Ventilation</span>
+                <span class="midea-chart-legend-item"><span style="display:inline-block; width:10px; height:10px; background:rgba(148, 163, 184, 0.35); border-radius:2px;"></span> En veille</span>
                 <span class="midea-chart-legend-item"><span style="display:inline-block; width:12px; height:2px; background:#38bdf8;"></span> Humidité ambiante</span>
                 <span class="midea-chart-legend-item"><span style="display:inline-block; width:12px; height:0; border-top:2px dashed #10b981;"></span> Consigne</span>
               </div>
@@ -22586,7 +22592,7 @@ function renderHomeOverviewTab() {
         const tgtHum = d.target_humidity ? Math.round(d.target_humidity) : 50;
         const isComp = Boolean(d.power && d.compressor_running);
         const locBadge = (d.location_id || 'maison').toUpperCase();
-        const statusTxt = !d.power ? 'Arrêt' : (d.tank_full ? '⚠️ Bac plein' : (isComp ? '💧 Compresseur actif' : '🌪️ Ventilateur seul'));
+        const statusTxt = !d.power ? 'Arrêt' : (d.tank_full ? '⚠️ Bac plein' : (d.defrosting ? '❄️ Dégivrage' : (isComp ? '💧 Compresseur actif' : '💤 En veille')));
         const devIdEsc = escapeHtml(String(d.device_id));
         html += `
           <div class="quick-climate-card ${isComp ? 'is-dehum-active' : ''}">
@@ -22935,7 +22941,7 @@ function renderUnifiedClimateTab() {
               <div class="quick-climate-card ${isComp ? 'is-dehum-active' : ''}">
                 <div style="display:flex; justify-content:space-between;">
                   <strong>💧 ${escapeHtml(d.name || 'Déshumidificateur')} (${escapeHtml((d.location_id || '').toUpperCase())})</strong>
-                  <span class="hint">${!d.power ? 'Arrêt' : (d.tank_full ? '⚠️ Bac plein' : (isComp ? '💧 Compresseur' : '🌪️ Ventilateur seul'))}</span>
+                  <span class="hint">${!d.power ? 'Arrêt' : (d.tank_full ? '⚠️ Bac plein' : (d.defrosting ? '❄️ Dégivrage' : (isComp ? '💧 Compresseur' : '💤 En veille')))}</span>
                 </div>
                 <div style="font-size:22px; font-weight:700; font-family:var(--font-mono); color:#38bdf8; margin:4px 0;">
                   ${d.current_humidity ? Math.round(d.current_humidity) + ' %' : '—'} <small class="hint">Cible : ${d.target_humidity || 50} %</small>
@@ -23988,16 +23994,26 @@ function computeWholeHomePowerBreakdown(locFilter = 'all') {
   mideaDevs.forEach(d => {
     const loc = (d.location_id || 'maison').charAt(0).toUpperCase() + (d.location_id || 'maison').slice(1);
     const isComp = Boolean(d.power && d.compressor_running && !d.tank_full);
-    const isFanOnly = Boolean(d.power && !d.compressor_running && !d.tank_full);
-    // 50-pint dehumidifier draws ~480W with compressor running, ~45W fan only
-    const w = isComp ? 480 : (isFanOnly ? 45 : 0);
+    const isDefrost = Boolean(d.power && d.defrosting && !d.tank_full);
+    const isStandby = Boolean(d.power && !isComp && !isDefrost && !d.tank_full);
+    // 50-pint dehumidifier draws ~430W (high fan) / ~380W (low fan) with compressor running,
+    // ~38W during defrost (fan only), ~2W in standby (target reached, fan & compressor off)
+    const w = isComp ? (Number(d.fan_speed || 40) >= 70 ? 430 : 380) : (isDefrost ? 38 : (isStandby ? 2 : 0));
     categories.dehum.watts += w;
     addLocTracked(d.location_id || loc, w);
     rows.push({
       name: `💧 ${d.name || 'Déshumidificateur Danby'}`,
       location: loc,
       category: 'Déshumidificateur',
-      state: !d.power ? 'Arrêt' : (d.tank_full ? 'Bac plein (en pause)' : (isComp ? `Compresseur actif (${d.current_humidity || '—'} % → ${d.target_humidity || 50} %)` : `Ventilateur seul (${d.current_humidity || '—'} % HR)`)),
+      state: !d.power
+        ? 'Arrêt'
+        : (d.tank_full
+            ? 'Bac plein (en pause)'
+            : (isDefrost
+                ? 'Dégivrage (ventilateur actif)'
+                : (isComp
+                    ? `Compresseur actif (${d.current_humidity || '—'} % → ${d.target_humidity || 50} %)`
+                    : `En veille (${d.current_humidity || '—'} % ≤ ${d.target_humidity || 50} %)`))),
       watts: w,
       source: 'estimated',
       sourceLabel: 'Estimé selon l\'état',

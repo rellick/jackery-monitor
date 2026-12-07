@@ -30,6 +30,7 @@ async def test_midea_client_poll_and_control(tmp_path, monkeypatch):
     mock_state1.target_humidity = 45
     mock_state1.current_temperature = 21.5
     mock_state1.tank_full = False
+    mock_state1.defrosting = False
     mock_state1.fan_speed = 60
     mock_state1.mode = 1
     mock_dev1.state = mock_state1
@@ -47,6 +48,7 @@ async def test_midea_client_poll_and_control(tmp_path, monkeypatch):
     mock_state2.target_humidity = 50
     mock_state2.current_temperature = 19.0
     mock_state2.tank_full = True  # Tank full!
+    mock_state2.defrosting = False
     mock_state2.fan_speed = 40
     mock_state2.mode = 1
     mock_dev2.state = mock_state2
@@ -69,12 +71,22 @@ async def test_midea_client_poll_and_control(tmp_path, monkeypatch):
             assert d1["tank_full"] is False
             assert d1["fan_speed"] == 60
             assert d1["location_id"] == "maison"
+            assert d1["operational_status"] == "dehumidifying"
+            assert d1["standby"] is False
 
             d2 = next(d for d in devs if d["device_id"] == "87654321")
             assert d2["name"] == "Danby Atelier"
             assert d2["power"] is False
             assert d2["current_humidity"] == 64
             assert d2["tank_full"] is True
+
+            # Test set_target_humidity above current_humidity -> standby (fan & compressor off)
+            res_standby = await client.set_target_humidity("12345678", 65)
+            mock_dev1.set_state.assert_called_with(cloud=mock_cloud, target_humidity=65)
+            assert res_standby["operational_status"] == "standby"
+            assert res_standby["standby"] is True
+            assert res_standby["fan_only"] is False
+            assert res_standby["compressor_running"] is False
 
             # Test set_target_humidity
             await client.set_target_humidity("12345678", 50)
@@ -152,14 +164,14 @@ def test_midea_operational_status_computation():
     assert comp is True
     assert fan is False
 
-    # 6. Satisfied humidity setpoint (current humidity <= target humidity -> fan only)
+    # 6. Satisfied humidity setpoint (current humidity <= target humidity -> silent standby)
     status, comp, fan = _compute_operational_status(power=True, tank_full=False, defrosting=False, mode=1, current_humidity=42, target_humidity=45)
-    assert status == "fan_only"
+    assert status == "standby"
     assert comp is False
-    assert fan is True
+    assert fan is False
 
     status, comp, fan = _compute_operational_status(power=True, tank_full=False, defrosting=False, mode=1, current_humidity=45, target_humidity=45)
-    assert status == "fan_only"
+    assert status == "standby"
     assert comp is False
-    assert fan is True
+    assert fan is False
 

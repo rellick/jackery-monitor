@@ -124,7 +124,7 @@
   2. **Raw Operational State Preservation**: Never discard or prematurely collapse granular state into a single opaque number:
      - **Sinopé Thermostats**: Preserve the raw duty cycle percentage (`equipment_status = heat_level_pct`, 0-100%) and setpoint/configured element wattage in `state_json` so regression models can validate physical baseboard wattage against Hilo meter deltas.
      - **LG ThinQ Appliances**: Track sub-component states in `state_json` (individual cooktop burners with power levels 1-10, oven cavity preheating/bake temperatures, washer cycle steps [wash/rinse/spin], dryer heating cycles, refrigerator door and express freeze events).
-     - **Danby / Midea Dehumidifiers**: Preserve operating mode in `equipment_status` (0=off, 1=compressor, 2=fan_only, 3=defrost, 4=tank_full).
+     - **Danby / Midea Dehumidifiers**: Preserve operating mode in `equipment_status` (0=off, 1=compressor, 2=standby, 3=defrost, 4=tank_full).
      - **Daikin Heat Pumps**: Preserve equipment status (cool, heat, fan, circulating) and indoor/outdoor temperatures to model ambient COP curves.
      - **Tesla EV Charging**: Preserve contactor state, grid voltage, vehicle current, battery SOC%, charging state, time to full charge, and inferred charger type (`wall_connector`, `mobile_connector_l1`, `mobile_connector_l2`, `supercharger`) in `state_json`.
   3. **High-Frequency Polling on Active States**: Pollers should dynamically accelerate polling (e.g. from 60s to 15s-30s) when appliances, vehicles, or cooking zones are actively running to capture sharp transition edges against whole-home smart meter demand.
