@@ -2587,9 +2587,12 @@ async def _inverter_watchdog_tick(device_sn: str, telemetry: dict,
         return
     ac_on = bool(telemetry.get("ac_on"))
     out_w = telemetry.get("output_power_w")
+    solar_w = telemetry.get("solar_input_w")
+    ac_input_w = telemetry.get("ac_input_w")
     rs = inverter_watchdog.get_state(device_sn)
     prior_attempts = rs.consecutive_attempts
     prior_error = rs.error_message
+    prior_solar_suspended = rs.solar_suspended
     # Hardware-trip detection is OPT-IN: 0 disables. Operators set the
     # floor below their known 24/7 base load (this rig: house never drops
     # under ~450W, so 100W can only ever mean the inverter died).
@@ -2597,9 +2600,23 @@ async def _inverter_watchdog_tick(device_sn: str, telemetry: dict,
         user_settings.get("inverter_trip_recovery_min_w") or 0)
     action = inverter_watchdog.evaluate(
         rs, ac_on, float(out_w) if out_w is not None else None,
+        solar_w=float(solar_w) if solar_w is not None else None,
+        ac_input_w=float(ac_input_w) if ac_input_w is not None else None,
         sample_ts=frame_ts, collapse_floor_w=collapse_floor)
     # Edge-triggered logging: only log on state transitions so the
     # event log stays clean while we're idle.
+    if action == "solar_suspended" and not prior_solar_suspended:
+        log.info(
+            "inverter_watchdog: %s suspended during unloaded solar charging "
+            "(solar=%.0fW, load=0W)",
+            device_sn, float(solar_w or 0),
+        )
+    elif prior_solar_suspended and not rs.solar_suspended:
+        log.info(
+            "inverter_watchdog: %s resumed from solar suspension "
+            "(ac_on=%s, ac_input_w=%.0fW)",
+            device_sn, ac_on, float(ac_input_w or 0),
+        )
     if action in ("retry", "cycle"):
         phase = ("slow" if rs.consecutive_attempts
                  > inverter_watchdog.DEFAULT_MAX_ATTEMPTS else "fast")

@@ -361,3 +361,211 @@ def test_no_output_signal_is_backcompat():
     s = _fresh()
     assert inverter_watchdog.evaluate(s, True, now_ts=1000.0) == "idle"
     assert inverter_watchdog.evaluate(s, False, now_ts=1002.0) == "retry"
+
+
+# ---------- Solar-idle suspension ----------
+def test_solar_idle_suspends_watchdog():
+    """Solar > 0 W + 0 W load + 0 W grid AC + ac_on=False -> solar_suspended."""
+    s = _fresh()
+    action = inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=28.0, ac_input_w=0.0, now_ts=1000.0)
+    assert action == "solar_suspended"
+    assert s.solar_suspended is True
+    assert s.consecutive_attempts == 0
+
+
+def test_solar_suspended_stays_latched_through_clouds_and_sunset():
+    """Once solar_suspended, solar_w dropping to 0 W stays suspended."""
+    s = _fresh()
+    assert inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=45.0, ac_input_w=0.0, now_ts=1000.0) == "solar_suspended"
+    # Passing clouds / sunset: solar drops to 0 W.
+    for dt in (60, 600, 3600):
+        assert inverter_watchdog.evaluate(
+            s, False, 0.0, solar_w=0.0, ac_input_w=0.0, now_ts=1000.0 + dt
+        ) == "solar_suspended"
+    assert s.solar_suspended is True
+    assert s.consecutive_attempts == 0
+
+
+def test_solar_suspended_resumes_when_ac_turns_on():
+    """AC turning back on clears solar_suspended; later AC=OFF with 0 solar retries."""
+    s = _fresh()
+    assert inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=50.0, ac_input_w=0.0, now_ts=1000.0) == "solar_suspended"
+    assert inverter_watchdog.evaluate(
+        s, True, 0.0, solar_w=50.0, ac_input_w=0.0, now_ts=1010.0) == "idle"
+    assert s.solar_suspended is False
+    # Now back indoors with 0 solar: unexpected AC=OFF triggers retry.
+    assert inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=0.0, ac_input_w=0.0, now_ts=1020.0) == "retry"
+    assert s.consecutive_attempts == 1
+
+
+def test_solar_suspended_resumes_when_grid_ac_reconnects():
+    """Plugging back into grid AC while AC port is OFF clears suspension and retries."""
+    s = _fresh()
+    assert inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=0.0, ac_input_w=0.0, now_ts=1000.0) == "retry"
+    # Reset via clean solar idle suspension first.
+    s = _fresh()
+    assert inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=40.0, ac_input_w=0.0, now_ts=1000.0) == "solar_suspended"
+    # Sunset (solar=0), still suspended.
+    assert inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=0.0, ac_input_w=0.0, now_ts=1500.0) == "solar_suspended"
+    # Plugged back into wall outlet -> ac_input_w > 0 -> resume & retry AC on.
+    assert inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=0.0, ac_input_w=400.0, now_ts=1600.0) == "retry"
+    assert s.solar_suspended is False
+    assert s.consecutive_attempts == 1
+
+
+def test_phantom_solar_jitter_during_grid_charging_does_not_suspend():
+    """Small ip - acip jitter (1-3W) during wall charging must NOT suspend."""
+    s = _fresh()
+    action = inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=2.0, ac_input_w=400.0, now_ts=1000.0)
+    assert action == "retry"
+    assert s.solar_suspended is False
+
+
+def test_trip_under_ac_load_during_solar_keeps_retrying():
+    """Using AC load while solar charging: an unexpected trip retries continuously."""
+    s = _fresh()
+    t = 1000.0
+    assert inverter_watchdog.evaluate(
+        s, True, 150.0, solar_w=200.0, ac_input_w=0.0, now_ts=t) == "idle"
+    # 10s later, inverter drops AC output while solar is still active.
+    assert inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=200.0, ac_input_w=0.0, now_ts=t + 10.0) == "retry"
+    assert s.trip_from_load is True
+    assert s.solar_suspended is False
+    # Even past the 30s guard window, multi-attempt recovery continues.
+    assert inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=200.0, ac_input_w=0.0, now_ts=t + 45.0) == "retry"
+    assert s.consecutive_attempts == 2
+    # Recovery clears trip_from_load.
+    assert inverter_watchdog.evaluate(
+        s, True, 150.0, solar_w=200.0, ac_input_w=0.0, now_ts=t + 55.0) == "idle"
+    assert s.trip_from_load is False
+
+
+def test_unplugged_ups_carried_outside_suspends_cleanly():
+    """UPS load unplugged & carried outside (>30s later) suspends cleanly."""
+    s = _fresh()
+    t = 1000.0
+    assert inverter_watchdog.evaluate(
+        s, True, 130.0, solar_w=0.0, ac_input_w=0.0, now_ts=t) == "idle"
+    # 25 minutes later outside with solar plugged in and AC turned off.
+    assert inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=28.0, ac_input_w=0.0, now_ts=t + 1500.0
+    ) == "solar_suspended"
+    assert s.solar_suspended is True
+
+
+def test_user_off_during_solar_transitions_to_solar_suspended():
+    """User clicks AC OFF via UI while solar charging with a load: grace -> solar_suspended."""
+    s = _fresh()
+    t = 1000.0
+    assert inverter_watchdog.evaluate(
+        s, True, 150.0, solar_w=200.0, ac_input_w=0.0, now_ts=t) == "idle"
+    inverter_watchdog.record_user_off(s, now_ts=t + 2.0)
+    # Within 60s user grace -> suppressed.
+    assert inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=200.0, ac_input_w=0.0, now_ts=t + 10.0) == "user_grace"
+    # After 60s grace expires -> transitions directly into solar_suspended, no retry!
+    assert inverter_watchdog.evaluate(
+        s, False, 0.0, solar_w=200.0, ac_input_w=0.0, now_ts=t + 65.0
+    ) == "solar_suspended"
+    assert s.solar_suspended is True
+    assert s.consecutive_attempts == 0
+
+
+def test_nonzero_load_or_none_output_does_not_suspend():
+    """output_w > 0 or output_w=None must not trigger initial solar suspension."""
+    s1 = _fresh()
+    assert inverter_watchdog.evaluate(
+        s1, False, 25.0, solar_w=100.0, ac_input_w=0.0, now_ts=1000.0) == "retry"
+    assert s1.solar_suspended is False
+
+    s2 = _fresh()
+    assert inverter_watchdog.evaluate(
+        s2, False, None, solar_w=100.0, ac_input_w=0.0, now_ts=1000.0) == "retry"
+    assert s2.solar_suspended is False
+
+
+def test_state_to_dict_and_dismiss_include_solar_fields():
+    """state_to_dict includes solar_suspended and dismiss_error clears solar fields."""
+    s = _fresh()
+    s.solar_suspended = True
+    s.trip_from_load = True
+    s.last_ac_load_ts = 1234.0
+    d = inverter_watchdog.state_to_dict(s)
+    assert d["solar_suspended"] is True
+
+    inverter_watchdog.dismiss_error(s)
+    assert s.solar_suspended is False
+    assert s.trip_from_load is False
+    assert s.last_ac_load_ts == 0.0
+
+
+async def test_server_watchdog_tick_forwards_solar_and_skips_ac_on(
+    isolated_data, monkeypatch, tmp_path
+):
+    """server._inverter_watchdog_tick forwards solar_input_w and ac_input_w and
+    never sends set_output('ac', True) while unloaded solar charging."""
+    monkeypatch.setenv("JACKERY_MOCK", "1")
+    monkeypatch.setenv("BACKEND", "mock")
+    monkeypatch.setenv("JACKERY_DB", str(tmp_path / "energy.db"))
+
+    import energy_db
+    import server as server_mod
+
+    inverter_watchdog.reset_state()
+    calls = []
+
+    class FakeClient:
+        backend_name = "mock"
+
+        async def set_output(self, port, on, *, device_sn=None):
+            calls.append((port, on, device_sn))
+
+    test_db = energy_db.EnergyDB(str(tmp_path / "energy.db"))
+    sn = "855125041000515"
+    test_db.set_device_param(sn, "inverter_watchdog_enabled", 1, source="user")
+
+    monkeypatch.setattr(server_mod.state, "client", FakeClient())
+    monkeypatch.setattr(server_mod.state, "energy", test_db)
+    monkeypatch.setattr(server_mod.user_settings, "get", lambda k: 0)
+
+    # Solar charging, 0 W load, AC off -> must suspend without sending AC-on.
+    await server_mod._inverter_watchdog_tick(
+        sn,
+        {
+            "ac_on": False,
+            "output_power_w": 0,
+            "solar_input_w": 35,
+            "ac_input_w": 0,
+        },
+        model_code=5,
+        frame_ts=1000.0,
+    )
+    assert calls == []
+    rs = inverter_watchdog.get_state(sn)
+    assert rs.solar_suspended is True
+
+    # Plugged back into wall AC while AC still off -> resumes and sends AC-on.
+    await server_mod._inverter_watchdog_tick(
+        sn,
+        {
+            "ac_on": False,
+            "output_power_w": 0,
+            "solar_input_w": 0,
+            "ac_input_w": 400,
+        },
+        model_code=5,
+        frame_ts=1010.0,
+    )
+    assert calls == [("ac", True, sn)]
+    assert rs.solar_suspended is False

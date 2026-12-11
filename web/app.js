@@ -16563,15 +16563,19 @@ function applyStatus(s) {
   const wd = s.inverter_watchdog;
   if (acSw) {
     if (wd && wd.error_message) {
-      acSw.classList.remove('wd-warn');
+      acSw.classList.remove('wd-warn', 'wd-solar');
       acSw.classList.add('wd-err');
       acSw.title = `${translateControllerReason(wd.error_message)}\n\nCliquer sur CA pour effacer cette erreur.`;
     } else if (wd && wd.consecutive_attempts > 0) {
-      acSw.classList.remove('wd-err');
+      acSw.classList.remove('wd-err', 'wd-solar');
       acSw.classList.add('wd-warn');
       acSw.title = `Relance de l'onduleur en cours : tentative ${wd.consecutive_attempts}/5 (commande envoyée toutes les 10 s).`;
-    } else {
+    } else if (wd && wd.solar_suspended) {
       acSw.classList.remove('wd-err', 'wd-warn');
+      acSw.classList.add('wd-solar');
+      acSw.title = 'Rétablissement automatique CA en pause pendant la recharge solaire sans charge (0 W) afin d\'éviter la consommation à vide de l\'onduleur.';
+    } else {
+      acSw.classList.remove('wd-err', 'wd-warn', 'wd-solar');
       acSw.title = 'État en lecture seule (l\'API infonuagique Jackery ne permet pas la commutation à distance)';
     }
   }

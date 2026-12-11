@@ -52,7 +52,18 @@ EXPLORER_5000_PLUS_MODEL_CODES = frozenset((13, 22))
 # "cycle" = hardware-trip recovery: the port CLAIMS on (oac=1) but output
 # collapsed, so a plain AC-on is a no-op — the caller must toggle
 # off -> on to reset the inverter.
-Action = Literal["idle", "retry", "cycle", "waiting", "user_grace", "error"]
+# "solar_suspended" = AC is intentionally off while solar charging with 0 W load
+# (no grid AC input); watchdog stays paused across clouds/sunset until AC turns
+# back on or grid AC reconnects.
+Action = Literal[
+    "idle",
+    "retry",
+    "cycle",
+    "waiting",
+    "user_grace",
+    "solar_suspended",
+    "error",
+]
 
 
 @dataclass
@@ -81,6 +92,10 @@ class WatchdogState:
     last_sample_ts: float = 0.0        # dedup: bridge serves cached frames
     hw_trip_active: bool = False       # episode latch — see module doc
     episode_cycles: int = 0            # off->on cycles fired this episode
+    # ---- solar-idle suspension ----
+    solar_suspended: bool = False
+    last_ac_load_ts: float = 0.0
+    trip_from_load: bool = False
 
 
 DEFAULT_RETRY_INTERVAL_S = 10.0
@@ -89,6 +104,9 @@ DEFAULT_USER_GRACE_S = 60.0
 # After max_attempts fast retries, keep trying at this cadence forever
 # (post-shutdown the unit refuses AC-on for 1min+ while it boots).
 DEFAULT_SLOW_RETRY_INTERVAL_S = 60.0
+# If an active AC load (> 0 W) was running right before ac_on dropped to False,
+# treat it as an unexpected trip under load rather than idle solar charging.
+DEFAULT_SOLAR_TRIP_GUARD_S = 30.0
 
 # Hardware-trip signature gates (see module docstring). The floor itself
 # is per-rig config (settings: inverter_trip_recovery_min_w; 0 disables).
@@ -153,6 +171,8 @@ def evaluate(
     ac_on: bool,
     output_w: float | None = None,
     *,
+    solar_w: float | None = None,
+    ac_input_w: float | None = None,
     sample_ts: float | None = None,
     collapse_floor_w: float = 0.0,
     now_ts: float | None = None,
@@ -160,6 +180,7 @@ def evaluate(
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     user_grace_s: float = DEFAULT_USER_GRACE_S,
     slow_retry_interval_s: float = DEFAULT_SLOW_RETRY_INTERVAL_S,
+    solar_trip_guard_s: float = DEFAULT_SOLAR_TRIP_GUARD_S,
 ) -> Action:
     """Drive the recovery state machine one tick. Mutates `state`.
 
@@ -167,6 +188,11 @@ def evaluate(
         state: per-device runtime, modified in place.
         ac_on: current AC-port state from the latest telemetry.
         output_w: live output power (hardware-trip detection input).
+        solar_w: live solar input power in watts (suspends watchdog when
+            solar charging with zero load and no grid AC input).
+        ac_input_w: live grid AC input power in watts (guards against
+            phantom solar jitter during wall charging and resumes recovery
+            when plugged back into grid AC).
         sample_ts: the telemetry frame's own timestamp — used to dedup
             re-served cached frames so the collapse debounce counts
             distinct observations, not poll ticks.
@@ -179,16 +205,20 @@ def evaluate(
         user_grace_s: skip watchdog this long after a user-initiated OFF.
         slow_retry_interval_s: retry cadence AFTER the error badge is
             latched on the port-off path — that recovery never stops.
+        solar_trip_guard_s: seconds after an active AC load (> 0 W) during
+            which an AC=OFF transition is treated as an unexpected trip
+            rather than idle solar charging.
 
     Returns one of the Action strings. Callers should:
-        - "retry"       → send AC-on MQTT command
-        - "cycle"       → hardware trip: send AC-off, pause, AC-on
-        - "idle"        → AC healthy; nothing to do
-        - "waiting"     → mid-recovery, holding for retry interval
-        - "user_grace"  → user turned AC off recently; suppressed
-        - "error"       → badge latched (port-off path keeps slow
-                          retries; hardware-trip path stops after the
-                          cycle cap until output genuinely recovers)
+        - "retry"           → send AC-on MQTT command
+        - "cycle"           → hardware trip: send AC-off, pause, AC-on
+        - "idle"            → AC healthy; nothing to do
+        - "waiting"         → mid-recovery, holding for retry interval
+        - "user_grace"      → user turned AC off recently; suppressed
+        - "solar_suspended" → unloaded solar charging; watchdog paused
+        - "error"           → badge latched (port-off path keeps slow
+                              retries; hardware-trip path stops after the
+                              cycle cap until output genuinely recovers)
     """
     now = float(now_ts if now_ts is not None else time.time())
     grace_active = bool(state.last_user_off_ts
@@ -202,6 +232,9 @@ def evaluate(
         _track_collapse(state, ac_on, output_w, sample_ts,
                         collapse_floor_w, now)
 
+    if ac_on and output_w is not None and output_w > 0:
+        state.last_ac_load_ts = now
+
     effective_on = ac_on and not state.hw_trip_active
     if effective_on:
         # AC healthy (either our recovery worked or an external action
@@ -210,9 +243,35 @@ def evaluate(
         # collapse bookkeeping (it self-maintains in _track_collapse).
         state.consecutive_attempts = 0
         state.error_message = None
+        state.solar_suspended = False
+        state.trip_from_load = False
         return "idle"
     if grace_active:
         return "user_grace"
+    if not ac_on:
+        # Require zero grid AC input so small ip-acip measurement jitter (1-3W)
+        # during wall charging cannot falsely pause the watchdog, and plugging
+        # back into wall power immediately resumes UPS protection.
+        grid_charging = ac_input_w is not None and ac_input_w > 0
+        zero_load = output_w is not None and output_w <= 0
+        has_solar = solar_w is not None and solar_w > 0
+
+        if state.solar_suspended and grid_charging:
+            state.solar_suspended = False
+
+        if not state.solar_suspended:
+            if (not state.trip_from_load
+                    and state.last_ac_load_ts > 0
+                    and (now - state.last_ac_load_ts) <= solar_trip_guard_s):
+                state.trip_from_load = True
+            if (has_solar and zero_load and not grid_charging
+                    and not state.trip_from_load):
+                state.solar_suspended = True
+                state.consecutive_attempts = 0
+                state.error_message = None
+
+        if state.solar_suspended:
+            return "solar_suspended"
     # Hardware-trip episode: hard cap on off->on cycles. A genuine trip
     # either resets on the first cycle or two; anything beyond that is
     # more likely a false positive or a unit that needs eyes on it —
@@ -270,6 +329,8 @@ def record_user_off(state: WatchdogState, now_ts: float | None = None) -> None:
     """Stamp the user-initiated AC-off timestamp. Called from the AC
     toggle endpoint when the user clicks AC OFF in our UI."""
     state.last_user_off_ts = float(now_ts if now_ts is not None else time.time())
+    state.trip_from_load = False
+    state.last_ac_load_ts = 0.0
 
 
 def dismiss_error(state: WatchdogState) -> None:
@@ -282,6 +343,9 @@ def dismiss_error(state: WatchdogState) -> None:
     state.episode_cycles = 0
     state.first_low_ts = 0.0
     state.low_samples = 0
+    state.solar_suspended = False
+    state.trip_from_load = False
+    state.last_ac_load_ts = 0.0
 
 
 # ---------- Per-device runtime registry ----------
@@ -318,4 +382,5 @@ def state_to_dict(state: WatchdogState) -> dict:
         "episode_cycles": state.episode_cycles,
         "low_samples": state.low_samples,
         "last_high_output_ts": state.last_high_output_ts,
+        "solar_suspended": state.solar_suspended,
     }
