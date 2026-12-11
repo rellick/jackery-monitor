@@ -160,6 +160,41 @@ def _extract_int(val: Any) -> int | None:
         return None
 
 
+def _extract_demand_pct(val: Any) -> float | None:
+    """Convert Daikin 0..200 half-percent demand value to 0..100%, filtering N/A sentinels (255)."""
+    raw = _extract_float(val)
+    if raw is None or raw < 0 or raw > 200:
+        return None
+    return round(raw / 2.0, 1)
+
+
+def _resolve_electric_heat_kit_kw(raw_attrs: dict[str, Any]) -> tuple[float, float | None]:
+    """Resolve (total_kw, stage1_kw) for the air-handler electric heat kit.
+
+    `ctAHElectricHeatKitWattage` is a 0-based index into `ctAHHeaterKitOption1..12`
+    (e.g. index 5 -> `ctAHHeaterKitOption6 = 15` kW), while `ctAHElectricHeatKitSize`
+    reports the primary/stage-1 kW size (e.g. 10 kW on an asymmetric 10 + 5 kW kit).
+    """
+    raw_idx = _extract_int(raw_attrs.get("ctAHElectricHeatKitWattage"))
+    raw_size = _extract_float(raw_attrs.get("ctAHElectricHeatKitSize"))
+
+    total_kw: float | None = None
+    if raw_idx is not None and 0 <= raw_idx <= 11:
+        opt = _extract_float(raw_attrs.get(f"ctAHHeaterKitOption{raw_idx + 1}"))
+        if opt is not None and 0 < opt < 255:
+            total_kw = opt
+    if total_kw is None:
+        if raw_size is not None and 0 < raw_size < 255:
+            total_kw = raw_size
+        elif raw_idx is not None and 0 < raw_idx < 255:
+            total_kw = float(raw_idx)
+        else:
+            total_kw = 10.0
+
+    stage1_kw = raw_size if (raw_size is not None and 0 < raw_size < total_kw) else None
+    return total_kw, stage1_kw
+
+
 class DaikinClient:
     def __init__(self, request_timeout: float = DEFAULT_REQUEST_TIMEOUT) -> None:
         self._request_timeout = request_timeout
@@ -553,17 +588,10 @@ class DaikinClient:
         away_cool_sp = _extract_float(raw_attrs.get("cspAway"))
 
         # Granular compressor & airflow telemetry
-        ct_heat_demand = _extract_float(raw_attrs.get("ctOutdoorHeatRequestedDemand"))
-        heatpump_demand_pct = round(ct_heat_demand / 2.0, 1) if ct_heat_demand is not None else None
-
-        ct_cool_demand = _extract_float(raw_attrs.get("ctOutdoorCoolRequestedDemand"))
-        cooling_demand_pct = round(ct_cool_demand / 2.0, 1) if ct_cool_demand is not None else None
-
-        ct_fan_demand = _extract_float(raw_attrs.get("ctAHFanCurrentDemandStatus"))
-        fan_demand_pct = round(ct_fan_demand / 2.0, 1) if ct_fan_demand is not None else None
-
-        ct_aux_demand = _extract_float(raw_attrs.get("ctAHHeatRequestedDemand"))
-        aux_heat_demand_pct = round(ct_aux_demand / 2.0, 1) if ct_aux_demand is not None else None
+        heatpump_demand_pct = _extract_demand_pct(raw_attrs.get("ctOutdoorHeatRequestedDemand"))
+        cooling_demand_pct = _extract_demand_pct(raw_attrs.get("ctOutdoorCoolRequestedDemand"))
+        fan_demand_pct = _extract_demand_pct(raw_attrs.get("ctAHFanCurrentDemandStatus"))
+        aux_heat_demand_pct = _extract_demand_pct(raw_attrs.get("ctAHHeatRequestedDemand"))
 
         fan_cfm = None
         raw_cfm = _extract_int(raw_attrs.get("ctAHCurrentIndoorAirflow"))
@@ -575,9 +603,11 @@ class DaikinClient:
                 fan_cfm = raw_ifc_cfm
 
         # Physical inverter power estimation based on compressor demand, airflow CFM, and electric heat kit:
-        rated_heat_w = (_extract_float(raw_attrs.get("ctHeatingRatedPower")) or 295.0) * 10.0  # 2950 W rated
-        rated_cool_w = (_extract_float(raw_attrs.get("ctCoolingRatedPower")) or 380.0) * 10.0  # 3800 W rated
-        heat_kit_kw = _extract_float(raw_attrs.get("ctAHElectricHeatKitWattage")) or 5.0       # 5 kW electric heat strip
+        raw_rated_heat = _extract_float(raw_attrs.get("ctHeatingRatedPower"))
+        rated_heat_w = (raw_rated_heat if (raw_rated_heat is not None and 0 < raw_rated_heat < 2000) else 295.0) * 10.0
+        raw_rated_cool = _extract_float(raw_attrs.get("ctCoolingRatedPower"))
+        rated_cool_w = (raw_rated_cool if (raw_rated_cool is not None and 0 < raw_rated_cool < 2000) else 380.0) * 10.0
+        heat_kit_kw, heat_kit_stage1_kw = _resolve_electric_heat_kit_kw(raw_attrs)
 
         comp_power_w = 0.0
         blower_power_w = 0.0
@@ -586,9 +616,10 @@ class DaikinClient:
 
         # 1. Compressor modulation
         if eq_status == 3 and heatpump_demand_pct is not None and heatpump_demand_pct > 0:
-            # Heat pump heating: 600W min inverter speed to 2950W max inverter speed
-            min_w = 600.0
-            comp_power_w = min_w + (rated_heat_w - min_w) * (heatpump_demand_pct / 100.0)
+            # Convex inverter heating curve calibrated against Hilo smart meter:
+            # ~670W comp at 25%, ~1190W at 50%, ~1960W at 75%, rated_heat_w (2950W) at 100%
+            min_w = 450.0
+            comp_power_w = min_w + max(0.0, rated_heat_w - min_w) * ((heatpump_demand_pct / 100.0) ** 1.75)
         elif eq_status in (1, 2) and cooling_demand_pct is not None and cooling_demand_pct > 0:
             # Heat pump cooling: 550W min to 3800W max
             min_w = 550.0
@@ -605,9 +636,16 @@ class DaikinClient:
             spd = fan_circulate_speed or 0
             blower_power_w = 40.0 if spd == 0 else (95.0 if spd == 1 else 180.0)
 
-        # 3. Auxiliary Electric Heat (Heat kit)
+        # 3. Auxiliary Electric Heat (Heat kit, calibrated against Hilo smart meter)
         if aux_heat_demand_pct is not None and aux_heat_demand_pct > 0:
-            aux_power_w = (heat_kit_kw * 1000.0) * (aux_heat_demand_pct / 100.0)
+            if heat_kit_stage1_kw is not None:
+                if aux_heat_demand_pct <= 50.0:
+                    aux_kw = heat_kit_stage1_kw * (aux_heat_demand_pct / 50.0)
+                else:
+                    aux_kw = heat_kit_stage1_kw + (heat_kit_kw - heat_kit_stage1_kw) * ((aux_heat_demand_pct - 50.0) / 50.0)
+            else:
+                aux_kw = heat_kit_kw * (aux_heat_demand_pct / 100.0)
+            aux_power_w = aux_kw * 1000.0 * 0.95
 
         if comp_power_w > 0 or blower_power_w > 0 or aux_power_w > 0:
             power_w = round(comp_power_w + blower_power_w + aux_power_w, 1)
@@ -630,6 +668,8 @@ class DaikinClient:
             "fan_demand_pct": fan_demand_pct,
             "fan_cfm": fan_cfm,
             "aux_heat_demand_pct": aux_heat_demand_pct,
+            "aux_heat_kit_kw": heat_kit_kw,
+            "aux_power_w": round(aux_power_w, 1),
             "fan_circulate": fan_circulate,
             "fan_circulate_speed": fan_circulate_speed,
             "fan_circulate_duration": fan_circulate_duration,

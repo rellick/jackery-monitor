@@ -359,3 +359,133 @@ async def test_daikin_air_clean_timer_expiration():
         await asyncio.sleep(0.12)
         assert client.get_air_clean_state("dev1")["active"] is False
         set_fan_mock.assert_called_with("dev1", 0, 2, fan_circulate_duration=0)
+
+
+def test_daikin_format_mobile_device_heat_kit_and_inverter_calibration():
+    client = DaikinClient()
+    meta = {
+        "id": "dev-mobile-1",
+        "name": "Main Room",
+        "model": "ONEPLUS",
+        "firmwareVersion": "4.1.6",
+    }
+    base_attrs = {
+        "tempIndoor": 19.5,
+        "tempOutdoor": -2.0,
+        "equipmentStatus": 3,
+        "mode": 1,
+        "hspActive": 20.0,
+        "cspActive": 22.0,
+        "ctHeatingRatedPower": 295,
+        "ctCoolingRatedPower": 380,
+        "ctAHElectricHeatKitWattage": 5,  # 0-based index -> Option6 (15 kW)
+        "ctAHElectricHeatKitSize": 10,    # Stage 1 = 10 kW, Stage 2 = +5 kW
+        "ctAHHeaterKitOption1": 0,
+        "ctAHHeaterKitOption2": 5,
+        "ctAHHeaterKitOption3": 6,
+        "ctAHHeaterKitOption4": 8,
+        "ctAHHeaterKitOption5": 10,
+        "ctAHHeaterKitOption6": 15,
+        "ctAHHeaterKitOption7": 19,
+        "ctOutdoorHeatRequestedDemand": 200,  # 100%
+        "ctOutdoorCoolRequestedDemand": 0,
+        "ctAHFanCurrentDemandStatus": 160,
+        "ctAHCurrentIndoorAirflow": 1228,
+        "ctAHHeatRequestedDemand": 0,
+    }
+
+    # 1. Aux 0% -> 15 kW kit detected, 0 W aux
+    res0 = client._format_mobile_device(meta, base_attrs, "Maison")
+    assert res0["aux_heat_demand_pct"] == 0.0
+    assert res0["state_details"]["aux_heat_kit_kw"] == 15.0
+    assert res0["state_details"]["aux_power_w"] == 0.0
+
+    # 2. Asymmetric 15 kW 2-stage kit at 50% (Stage 1: 10 kW * 0.95 = 9500 W)
+    attrs_50 = dict(base_attrs, ctAHHeatRequestedDemand=100)
+    res50 = client._format_mobile_device(meta, attrs_50, "Maison")
+    assert res50["aux_heat_demand_pct"] == 50.0
+    assert res50["state_details"]["aux_power_w"] == 9500.0
+    expected_blower_1228 = 20.0 + 380.0 * ((1228.0 / 1450.0) ** 2.2)
+    assert res50["power_w"] == pytest.approx(2950.0 + expected_blower_1228 + 9500.0, abs=0.2)
+
+    # 3. Asymmetric 15 kW 2-stage kit at 100% (Stage 1+2: 15 kW * 0.95 = 14250 W)
+    attrs_100 = dict(base_attrs, ctAHHeatRequestedDemand=200)
+    res100 = client._format_mobile_device(meta, attrs_100, "Maison")
+    assert res100["aux_heat_demand_pct"] == 100.0
+    assert res100["state_details"]["aux_power_w"] == 14250.0
+    assert res100["power_w"] == pytest.approx(2950.0 + expected_blower_1228 + 14250.0, abs=0.2)
+
+    # 4. Symmetric 10 kW kit (Option5=10, Size=10)
+    sym_attrs = dict(base_attrs, ctAHElectricHeatKitWattage=4, ctAHHeatRequestedDemand=100)
+    res_sym_50 = client._format_mobile_device(meta, sym_attrs, "Maison")
+    assert res_sym_50["state_details"]["aux_heat_kit_kw"] == 10.0
+    assert res_sym_50["state_details"]["aux_power_w"] == 4750.0
+    res_sym_100 = client._format_mobile_device(
+        meta, dict(sym_attrs, ctAHHeatRequestedDemand=200), "Maison"
+    )
+    assert res_sym_100["state_details"]["aux_power_w"] == 9500.0
+
+    # 5. Fallback without option table
+    assert daikin_client._resolve_electric_heat_kit_kw({"ctAHElectricHeatKitSize": 10}) == (10.0, None)
+
+    # 6. Convex inverter heating curve at 25%, 50%, 100%
+    blower_877 = 20.0 + 380.0 * ((877.0 / 1450.0) ** 2.2)
+    res_hp25 = client._format_mobile_device(
+        meta,
+        dict(base_attrs, ctOutdoorHeatRequestedDemand=50, ctAHCurrentIndoorAirflow=877),
+        "Maison",
+    )
+    assert res_hp25["power_w"] == pytest.approx(450.0 + 2500.0 * (0.25 ** 1.75) + blower_877, abs=0.2)
+
+    res_hp50 = client._format_mobile_device(
+        meta,
+        dict(base_attrs, ctOutdoorHeatRequestedDemand=100, ctAHCurrentIndoorAirflow=877),
+        "Maison",
+    )
+    assert res_hp50["power_w"] == pytest.approx(450.0 + 2500.0 * (0.50 ** 1.75) + blower_877, abs=0.2)
+
+    blower_1131 = 20.0 + 380.0 * ((1131.0 / 1450.0) ** 2.2)
+    res_hp100 = client._format_mobile_device(
+        meta,
+        dict(base_attrs, ctOutdoorHeatRequestedDemand=200, ctAHCurrentIndoorAirflow=1131),
+        "Maison",
+    )
+    assert res_hp100["power_w"] == pytest.approx(2950.0 + blower_1131, abs=0.2)
+
+
+def test_daikin_format_mobile_device_sentinel_rejection():
+    client = DaikinClient()
+    meta = {
+        "id": "dev-mobile-sentinel",
+        "name": "Main Room",
+        "model": "ONEPLUS",
+        "firmwareVersion": "4.1.6",
+    }
+    sentinel_attrs = {
+        "tempIndoor": 21.0,
+        "tempOutdoor": 5.0,
+        "equipmentStatus": 3,
+        "mode": 1,
+        "ctOutdoorHeatRequestedDemand": 255,
+        "ctOutdoorCoolRequestedDemand": 255,
+        "ctAHFanCurrentDemandStatus": 255,
+        "ctAHHeatRequestedDemand": 255,
+        "ctAHElectricHeatKitWattage": 255,
+        "ctHeatingRatedPower": 65535,
+        "ctCoolingRatedPower": 65535,
+        "ctAHCurrentIndoorAirflow": 65535,
+        "ctIFCIndoorBlowerAirflow": 65535,
+    }
+    res = client._format_mobile_device(meta, sentinel_attrs, "Maison")
+    assert res["heatpump_demand_pct"] is None
+    assert res["cooling_demand_pct"] is None
+    assert res["fan_demand_pct"] is None
+    assert res["aux_heat_demand_pct"] is None
+    assert res["fan_cfm"] is None
+    assert res["state_details"]["aux_heat_kit_kw"] == 10.0
+    assert res["state_details"]["aux_power_w"] == 0.0
+    assert res["power_w"] == 1250.0
+
+    # Idle with sentinels drops cleanly to standby_w (35.0 W)
+    res_idle = client._format_mobile_device(meta, dict(sentinel_attrs, equipmentStatus=5), "Maison")
+    assert res_idle["power_w"] == 35.0
