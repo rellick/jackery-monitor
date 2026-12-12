@@ -154,3 +154,111 @@ def test_hilo_meter_history_route(client):
     data = res.json()
     assert data["device_sn"] == sn
     assert "history" in data
+
+
+def test_hilo_challenge_enrichment_flex_d_and_chalet_fallback(client):
+    import time
+    from datetime import datetime, timezone
+
+    now = int(time.time())
+    win_start = now - 3600
+    win_end = now + 3600
+
+    # Record meter samples for Maison inside the peak window
+    maison_meter_sn = "hilo_meter_maison_enrich"
+    server.state.energy.upsert_device(
+        device_sn=maison_meter_sn, name="Compteur Maison", brand="hilo", device_type="meter", location_id="maison"
+    )
+    server.state.energy.record_load(device_sn=maison_meter_sn, ts=win_start + 60, power_w=2000.0)
+    server.state.energy.record_load(device_sn=maison_meter_sn, ts=win_start + 360, power_w=2000.0)
+    server.state.energy.record_load(device_sn=maison_meter_sn, ts=win_start + 660, power_w=2000.0)
+
+    server.state.hilo._cached_meters["maison"] = [{
+        "device_sn": maison_meter_sn,
+        "name": "Compteur HQ — Maison",
+        "location_id": "maison",
+        "location_name": "Maison",
+        "brand": "hilo",
+        "device_type": "smart_meter",
+        "power_w": 2000.0,
+        "online": True,
+        "zigbee_channel": 19,
+    }]
+    server.state.hilo._cached_challenges["maison"] = [{
+        "location_id": "maison",
+        "location_name": "Maison",
+        "event_id": "flex-active",
+        "period": "AM",
+        "progress": "inProgress",
+        "rate_plan": "Flex",
+        "is_participating": True,
+        "reduction_start": datetime.fromtimestamp(win_start, tz=timezone.utc).isoformat(),
+        "reduction_end": datetime.fromtimestamp(win_end, tz=timezone.utc).isoformat(),
+        "baseline_kwh": None,
+        "current_kwh": None,
+        "reward": None,
+    }]
+
+    # Record Chalet load samples (Chalet Hilo meter is 0W out of range)
+    chalet_sinope_sn = "sinope_chalet_enrich_test"
+    server.state.energy.upsert_device(
+        device_sn=chalet_sinope_sn, name="Plinthe Chalet", brand="sinope", device_type="thermostat", location_id="chalet"
+    )
+    server.state.energy.record_load(device_sn=chalet_sinope_sn, ts=win_start + 60, power_w=1500.0)
+    server.state.energy.record_load(device_sn=chalet_sinope_sn, ts=win_start + 360, power_w=1500.0)
+    server.state.energy.record_load(device_sn=chalet_sinope_sn, ts=win_start + 660, power_w=1500.0)
+
+    server.state.hilo._cached_meters["chalet"] = [{
+        "device_sn": "hilo_meter_chalet_enrich",
+        "name": "Compteur HQ — Chalet",
+        "location_id": "chalet",
+        "location_name": "Chalet",
+        "brand": "hilo",
+        "device_type": "smart_meter",
+        "power_w": 0.0,
+        "online": True,
+    }]
+    server.state.hilo._cached_challenges["chalet"] = [{
+        "location_id": "chalet",
+        "location_name": "Chalet",
+        "event_id": "flex-chalet",
+        "period": "AM",
+        "progress": "inProgress",
+        "rate_plan": "Flex",
+        "is_participating": True,
+        "reduction_start": datetime.fromtimestamp(win_start, tz=timezone.utc).isoformat(),
+        "reduction_end": datetime.fromtimestamp(win_end, tz=timezone.utc).isoformat(),
+        "baseline_kwh": None,
+        "current_kwh": None,
+        "reward": None,
+    }]
+
+    res = client.get("/api/hilo/devices")
+    assert res.status_code == 200
+    data = res.json()
+
+    m_maison = next(m for m in data["meters"] if m["location_id"] == "maison")
+    assert m_maison["is_flex_d"] is True
+    assert m_maison["current_rate_cad"] > 0
+    assert m_maison["today_cost_cad"] is not None
+
+    ch_maison = next(c for c in data["challenges"] if c["event_id"] == "flex-active")
+    assert ch_maison["is_flex_d"] is True
+    assert ch_maison["peak_rate_cad"] == 0.46463
+    assert ch_maison["phase"] == "in_progress"
+    assert ch_maison["measured_source"] == "meter"
+    assert ch_maison["measured_kwh"] > 0
+    assert ch_maison["estimated_peak_cost_cad"] > 0
+
+    ch_chalet = next(c for c in data["challenges"] if c["event_id"] == "flex-chalet")
+    assert ch_chalet["measured_source"] == "estimated"
+    assert ch_chalet["measured_kwh"] > 0
+    assert ch_chalet["estimated_peak_cost_cad"] > 0
+
+    est_res = client.get("/api/hilo/history/estimated?location_id=chalet&hours=24")
+    assert est_res.status_code == 200
+    est_data = est_res.json()
+    assert est_data["location_id"] == "chalet"
+    assert len(est_data["history"]) >= 1
+    assert est_data["history"][0]["power_w"] > 0
+

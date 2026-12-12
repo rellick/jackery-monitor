@@ -63,10 +63,13 @@ def test_plan_for_location():
     plan_maison = locations.plan_for_location("maison")
     assert plan_maison.get("currency") == "CAD"
     assert plan_maison.get("type") == "tou"
+    assert plan_maison.get("dynamic_peak") is True
+    assert plan_maison.get("peak_rate") == 0.46463
 
     plan_chalet = locations.plan_for_location("chalet")
     assert plan_chalet.get("currency") == "CAD"
-    assert any(s.get("rate") == 0.55832 for s in plan_chalet.get("tou_rates", []))
+    assert plan_chalet.get("peak_rate") == 0.46463
+    assert any(s.get("rate") == 0.09103 for s in plan_chalet.get("tou_rates", []))
 
 
 def test_occupancy_mode_home_and_away():

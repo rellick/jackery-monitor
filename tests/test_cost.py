@@ -712,3 +712,103 @@ def test_hydro_quebec_preset_full_schedule(tmp_path, monkeypatch):
     # 18:00 should NOT be peak; should be off-peak 0.10652!
     assert cost.rate_at(hq_plan, calendar.timegm((2026, 7, 1, 18, 0, 0, 0, 0, 0))) == 0.10652
 
+
+def test_flex_d_dynamic_peak_pricing(tmp_path, monkeypatch):
+    """Flex D peak rate (0.46463) only applies during declared Hilo peak windows."""
+    cost = _fresh_cost(tmp_path, monkeypatch)
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    mtl = ZoneInfo("America/Toronto")
+    tz_off = -5 * 3600
+    presets = {p["id"]: p["plan"] for p in cost.list_presets()}
+    flex_t2 = presets["hq-tarif-flex-d"]
+    flex_t1 = presets["hq-tarif-flex-d-patrimonial"]
+
+    # Regular winter weekday morning (2026-12-11 08:00 local) WITHOUT peak event -> off-peak rate!
+    ts_winter_am = datetime(2026, 12, 11, 8, 0, tzinfo=mtl).timestamp()
+    assert cost.rate_at(flex_t2, ts_winter_am, tz_off) == cost.FLEX_D_WINTER_TIER2_RATE
+    assert cost.rate_at(flex_t1, ts_winter_am, tz_off) == cost.FLEX_D_WINTER_TIER1_RATE
+
+    # Same winter weekday morning WITH matching Hilo peak window (06:00-10:00) -> 0.46463!
+    peak_win = [(
+        datetime(2026, 12, 11, 6, 0, tzinfo=mtl).timestamp(),
+        datetime(2026, 12, 11, 10, 0, tzinfo=mtl).timestamp(),
+    )]
+    assert cost.rate_at(flex_t2, ts_winter_am, tz_off, peak_events=peak_win) == cost.FLEX_D_PEAK_RATE
+    assert cost.rate_at(flex_t1, ts_winter_am, tz_off, peak_events=peak_win) == cost.FLEX_D_PEAK_RATE
+
+    # Summer evening (2026-07-08 18:00 local) -> Tarif D summer rates
+    ts_summer = datetime(2026, 7, 8, 18, 0, tzinfo=mtl).timestamp()
+    assert cost.rate_at(flex_t2, ts_summer, -4 * 3600) == cost.TARIF_D_TIER2_RATE
+    assert cost.rate_at(flex_t1, ts_summer, -4 * 3600) == cost.TARIF_D_TIER1_RATE
+
+    # compute_savings & tou_distribution attribute peak kWh to the dynamic peak tier
+    history = [
+        {"ts": int(datetime(2026, 12, 11, 3, 0, tzinfo=mtl).timestamp()),
+         "input_wh": 2000, "output_wh": 0, "solar_wh": 0, "ac_input_wh": 2000},
+        {"ts": int(ts_winter_am),
+         "input_wh": 0, "output_wh": 2000, "solar_wh": 0, "ac_input_wh": 0},
+    ]
+    sav = cost.compute_savings(history, flex_t2, tz_off, peak_events=peak_win)
+    assert sav["grid_cost"] == round(2.0 * cost.FLEX_D_WINTER_TIER2_RATE, 2)
+    assert sav["baseline_cost"] == round(2.0 * cost.FLEX_D_PEAK_RATE, 2)
+
+    dist = cost.tou_distribution(history, flex_t2, tz_off, peak_events=peak_win)
+    peak_tier = next(t for t in dist["tiers"] if t["rate"] == cost.FLEX_D_PEAK_RATE)
+    assert peak_tier["discharged_kwh"] == 2.0
+
+
+def test_legacy_flex_d_auto_migration(tmp_path, monkeypatch):
+    """Saved legacy Flex D plans (0.55832 static weekday peak) auto-migrate on read."""
+    import json
+    cost = _fresh_cost(tmp_path, monkeypatch)
+    legacy = {
+        "type": "tou",
+        "currency": "CAD",
+        "holiday_calendar": "CA-QC",
+        "tier": "tier2",
+        "tou_rates": [
+            {"start_hour": 6, "end_hour": 10, "rate": 0.55832,
+             "label": "Pointe hivernale (matin)", "months": [12, 1, 2, 3]},
+            {"start_hour": 0, "end_hour": 6, "rate": 0.09103,
+             "label": "Hors pointe hivernal (2e tranche)", "months": [12, 1, 2, 3]},
+        ],
+    }
+    with open(cost.COST_PATH, "w") as f:
+        json.dump(legacy, f)
+    migrated = cost.get_plan()
+    assert migrated.get("dynamic_peak") is True
+    assert migrated.get("peak_rate") == cost.FLEX_D_PEAK_RATE
+    assert migrated["tou_rates"][0]["rate"] == cost.FLEX_D_WINTER_TIER2_RATE
+
+
+def test_estimate_daily_meter_cost_two_tier_and_peak(tmp_path, monkeypatch):
+    cost = _fresh_cost(tmp_path, monkeypatch)
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    mtl = ZoneInfo("America/Toronto")
+    tz_off = -5 * 3600
+    peak_start = datetime(2026, 12, 11, 6, 0, tzinfo=mtl).timestamp()
+    peak_end = datetime(2026, 12, 11, 10, 0, tzinfo=mtl).timestamp()
+    rows = [
+        {"ts": int(datetime(2026, 12, 11, 1, 0, tzinfo=mtl).timestamp()), "output_wh": 60000.0},
+        {"ts": int(datetime(2026, 12, 11, 7, 0, tzinfo=mtl).timestamp()), "output_wh": 4000.0},
+    ]
+    res = cost.estimate_daily_meter_cost(
+        rows,
+        plan_id="hq-tarif-flex-d",
+        tz_offset_seconds=tz_off,
+        peak_events=[(peak_start, peak_end)],
+        now_ts=datetime(2026, 12, 11, 12, 0, tzinfo=mtl).timestamp(),
+    )
+    assert res["total_kwh"] == 64.0
+    assert res["peak_kwh"] == 4.0
+    assert res["peak_cost_cad"] == round(4.0 * cost.FLEX_D_PEAK_RATE, 2)
+    expected = (40.0 * cost.FLEX_D_WINTER_TIER1_RATE) + (20.0 * cost.FLEX_D_WINTER_TIER2_RATE) + (4.0 * cost.FLEX_D_PEAK_RATE)
+    assert res["energy_cost_cad"] == round(expected, 2)
+    assert res["current_rate_cad"] == cost.FLEX_D_WINTER_TIER2_RATE
+    assert res["is_peak_now"] is False
+
+

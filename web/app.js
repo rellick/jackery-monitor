@@ -4555,7 +4555,12 @@ async function loadCostPlan() {
         chip.textContent = ['Fixe', rate, cur].filter(Boolean).join(' · ');
       } else if (p.type === 'tou') {
         const n = (p.tou_rates || p.slots || []).length;
-        chip.textContent = ['Horaire', `${n} plage${n === 1 ? '' : 's'}`, cur].filter(Boolean).join(' · ');
+        if (p.dynamic_peak && p.peak_rate != null) {
+          const pkCents = (Number(p.peak_rate) * 100).toFixed(2).replace('.', ',');
+          chip.textContent = [`Flex D`, `${pkCents} ¢ pointe`, cur].filter(Boolean).join(' · ');
+        } else {
+          chip.textContent = ['Horaire', `${n} plage${n === 1 ? '' : 's'}`, cur].filter(Boolean).join(' · ');
+        }
       } else {
         chip.textContent = '—';
       }
@@ -4563,6 +4568,12 @@ async function loadCostPlan() {
   } catch (e) {
     console.warn('cost plan load failed', e);
   }
+}
+
+function _updateCostFlexNote(plan) {
+  const note = $('cost-flex-d-note');
+  if (!note) return;
+  note.hidden = !(plan && plan.dynamic_peak);
 }
 
 function renderCostFields(plan) {
@@ -4603,13 +4614,14 @@ function renderCostFields(plan) {
   }
 
   if (plan?.type === 'flat') {
-    $('cost-flat-rate').value = plan.rate_per_kwh != null ? plan.rate_per_kwh : 0.1065;
+    $('cost-flat-rate').value = plan.rate_per_kwh != null ? plan.rate_per_kwh : 0.11142;
   }
   if (sel.value === '__custom_tou__') {
     $('cost-flat-row').hidden = true;
     $('cost-tou-row').hidden = false;
     $('cost-holidays-row').hidden = false;
     $('cost-custom-holidays-row').hidden = false;
+    _updateCostFlexNote(plan);
     renderTouEditor(JSON.parse(JSON.stringify(plan)));
   } else {
     applyCostSelection();
@@ -4621,6 +4633,8 @@ function deepEqualPlan(a, b) {
   if ((a.currency || 'CAD') !== (b.currency || 'CAD')) return false;
   if (a.type === 'flat') return a.rate_per_kwh === b.rate_per_kwh;
   if (a.type === 'tou') {
+    if (Boolean(a.dynamic_peak) !== Boolean(b.dynamic_peak)) return false;
+    if (Math.abs(Number(a.peak_rate || 0) - Number(b.peak_rate || 0)) > 1e-6) return false;
     if ((a.holiday_calendar || '') !== (b.holiday_calendar || '')) return false;
     const ha = (a.holidays || []).join(',');
     const hb = (b.holidays || []).join(',');
@@ -4783,6 +4797,7 @@ function applyCostSelection() {
     touRow.hidden = true;
     if (holRow) holRow.hidden = true;
     if (custHolRow) custHolRow.hidden = true;
+    _updateCostFlexNote(null);
     _costTouCurrent = null;
     return;
   }
@@ -4796,10 +4811,11 @@ function applyCostSelection() {
         type: 'tou',
         currency: $('cost-currency')?.value.trim() || 'CAD',
         tou_rates: [
-          { start_hour: 0, end_hour: 24, rate: 0.1065, label: 'tarif personnalisé' },
+          { start_hour: 0, end_hour: 24, rate: 0.11142, label: 'tarif personnalisé' },
         ],
       };
     }
+    _updateCostFlexNote(_costTouCurrent);
     renderTouEditor(JSON.parse(JSON.stringify(_costTouCurrent)));
     return;
   }
@@ -4810,8 +4826,9 @@ function applyCostSelection() {
     touRow.hidden = true;
     if (holRow) holRow.hidden = true;
     if (custHolRow) custHolRow.hidden = true;
+    _updateCostFlexNote(null);
     _costTouCurrent = null;
-    $('cost-flat-rate').value = preset.plan.rate_per_kwh != null ? preset.plan.rate_per_kwh : 0.1065;
+    $('cost-flat-rate').value = preset.plan.rate_per_kwh != null ? preset.plan.rate_per_kwh : 0.11142;
     if ($('cost-currency')) $('cost-currency').value = preset.plan.currency || 'CAD';
   } else if (preset.plan.type === 'tou') {
     flatRow.hidden = true;
@@ -4821,6 +4838,7 @@ function applyCostSelection() {
     if ($('cost-currency')) $('cost-currency').value = preset.plan.currency || 'CAD';
     if ($('cost-holiday-calendar')) $('cost-holiday-calendar').value = preset.plan.holiday_calendar || '';
     if ($('cost-custom-holidays')) $('cost-custom-holidays').value = (preset.plan.holidays || []).join(', ');
+    _updateCostFlexNote(preset.plan);
     renderTouEditor(JSON.parse(JSON.stringify(preset.plan)));
   }
 }
@@ -4886,6 +4904,13 @@ document.getElementById('cost-form')?.addEventListener('submit', async (e) => {
       currency: currency,
       tou_rates: touRates,
     };
+
+    if (_costTouCurrent.dynamic_peak) plan.dynamic_peak = true;
+    if (_costTouCurrent.peak_rate != null) plan.peak_rate = _costTouCurrent.peak_rate;
+    if (_costTouCurrent.peak_label) plan.peak_label = _costTouCurrent.peak_label;
+    if (_costTouCurrent.tier) plan.tier = _costTouCurrent.tier;
+    if (_costTouCurrent.tier_label) plan.tier_label = _costTouCurrent.tier_label;
+    if (_costTouCurrent.daily_threshold_kwh != null) plan.daily_threshold_kwh = _costTouCurrent.daily_threshold_kwh;
 
     const cal = $('cost-holiday-calendar')?.value.trim();
     if (cal) plan.holiday_calendar = cal;
@@ -10296,11 +10321,171 @@ let _lastHiloPollTs = null;
 const _hiloMeterHistData = {};
 let _hiloResizeBound = false;
 
-function drawHiloMeterChart(hist, hours) {
+function parseHiloTsMs(val) {
+  if (val == null || val === '') return null;
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return val > 1e12 ? val : val * 1000;
+  }
+  const ms = Date.parse(String(val));
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function getHiloLivePhase(ch, nowMs = Date.now()) {
+  if (!ch || typeof ch !== 'object') return 'unknown';
+  const rawProg = String(ch.progress || '').trim().toLowerCase();
+  if (rawProg.includes('cancel')) return 'cancelled';
+
+  const pS = parseHiloTsMs(ch.preheat_start);
+  const rS = parseHiloTsMs(ch.reduction_start);
+  const rE = parseHiloTsMs(ch.reduction_end) || (rS != null ? rS + 4 * 3600 * 1000 : null);
+  const rcE = parseHiloTsMs(ch.recovery_end) || (rE != null ? rE + 3600 * 1000 : null);
+
+  if (rS != null && rE != null) {
+    if (pS != null && nowMs < pS) return 'scheduled';
+    if (pS != null && nowMs >= pS && nowMs < rS) return 'preheat';
+    if (nowMs < rS) return 'scheduled';
+    if (nowMs < rE) return 'in_progress';
+    if (rcE != null && nowMs < rcE) return 'recovery';
+    return 'completed';
+  }
+  return ch.phase || rawProg || 'unknown';
+}
+
+function selectRelevantHiloChallenge(challenges, locFilter = 'all') {
+  const nowMs = Date.now();
+  const maxAgeMs = 48 * 3600 * 1000;
+  const list = Array.isArray(challenges) ? challenges : [];
+  const normLoc = (locFilter || 'all').toLowerCase();
+
+  const rank = {
+    in_progress: 0,
+    preheat: 1,
+    scheduled: 2,
+    recovery: 3,
+    completed: 4,
+  };
+
+  const candidates = [];
+  for (const ch of list) {
+    if (!ch || ch.is_participating === false) continue;
+    if (normLoc !== 'all' && String(ch.location_id || '').toLowerCase() !== normLoc) continue;
+    const rS = parseHiloTsMs(ch.reduction_start);
+    const rE = parseHiloTsMs(ch.reduction_end) || (rS != null ? rS + 4 * 3600 * 1000 : null);
+    if (rS == null || rE == null) continue;
+    // Strict 48h rule: hide any challenge finished more than 48h ago
+    if ((nowMs - rE) > maxAgeMs) continue;
+    const phase = getHiloLivePhase(ch, nowMs);
+    if (phase === 'cancelled') continue;
+    candidates.push({ ch, phase, rS, rE, prio: rank[phase] ?? 5 });
+  }
+
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => {
+    if (a.prio !== b.prio) return a.prio - b.prio;
+    if (a.phase === 'completed') return b.rE - a.rE; // most recently finished first
+    return a.rS - b.rS; // soonest upcoming first
+  });
+  return { ...candidates[0].ch, _livePhase: candidates[0].phase, _rS: candidates[0].rS, _rE: candidates[0].rE };
+}
+
+function fmtCentsKwh(rateCad) {
+  if (rateCad == null || !Number.isFinite(Number(rateCad))) return '—';
+  const cents = Number(rateCad) * 100;
+  return `${cents.toFixed(2).replace('.', ',')} ¢/kWh`;
+}
+
+function getHiloTariffDisplay(locFilter, filteredMeters) {
+  const meters = Array.isArray(filteredMeters) ? filteredMeters : [];
+  const preferredMeter = meters.find(m => Number(m.power_w) > 0 && m.current_rate_cad != null)
+    || meters.find(m => m.current_rate_cad != null);
+
+  if (preferredMeter) {
+    const lbl = String(preferredMeter.current_rate_label || '');
+    const shortLbl = lbl
+      .replace(/\s*\(2e tranche\)/i, '')
+      .replace(/\s*\(1re tranche\)/i, '')
+      .trim();
+    return {
+      isFlexD: Boolean(preferredMeter.is_flex_d),
+      rateCad: Number(preferredMeter.current_rate_cad),
+      peakRateCad: preferredMeter.peak_rate_cad != null ? Number(preferredMeter.peak_rate_cad) : 0.46463,
+      shortLabel: shortLbl,
+      isPeakNow: Boolean(preferredMeter.is_peak_now),
+    };
+  }
+
+  // Fallback before meters finish enriching
+  const locs = (lastStatus && lastStatus.locations) || [];
+  const targetLocId = (locFilter && locFilter !== 'all') ? locFilter.toLowerCase() : 'maison';
+  const locObj = locs.find(l => (l.id || '').toLowerCase() === targetLocId);
+  const planId = String(locObj?.plan_id || 'hq-tarif-flex-d').toLowerCase();
+  const month = new Date().getMonth() + 1;
+  const isWinter = [12, 1, 2, 3].includes(month);
+  const isFlexD = planId.startsWith('hq-tarif-flex-d');
+  const isTier1 = planId.includes('patrimonial');
+  let rateCad = isWinter ? (isTier1 ? 0.04886 : 0.09103) : (isTier1 ? 0.07065 : 0.11142);
+  let shortLabel = isWinter ? 'Hors pointe hivernal' : 'Tarif estival';
+  if (!isFlexD && planId.startsWith('hq-tarif-d') && !planId.includes('tdt')) {
+    rateCad = isTier1 ? 0.07065 : 0.11142;
+    shortLabel = isTier1 ? 'Tarif D (1re tranche)' : 'Tarif D (2e tranche)';
+  }
+  return {
+    isFlexD,
+    rateCad,
+    peakRateCad: 0.46463,
+    shortLabel,
+    isPeakNow: false,
+  };
+}
+
+function translateHiloDeviceType(raw) {
+  const k = String(raw || '').trim().toLowerCase();
+  const map = {
+    hub: 'Passerelle',
+    gateway: 'Passerelle',
+    heatingfloor: 'Plancher chauffant',
+    tstat: 'Thermostat',
+    thermostat: 'Thermostat',
+    basicthermostat: 'Thermostat',
+    lowvoltagethermostat: 'Thermostat basse tension',
+    switch: 'Interrupteur',
+    lightswitch: 'Interrupteur',
+    dimmer: 'Gradateur',
+    smartplug: 'Prise connectée',
+    outlet: 'Prise connectée',
+    waterheater: 'Chauffe-eau',
+    evcharger: 'Borne VÉ',
+    basicevcharger: 'Borne VÉ',
+  };
+  return map[k] || (raw || 'Appareil');
+}
+
+function translateHiloMode(raw) {
+  if (!raw) return '';
+  const k = String(raw).trim().toLowerCase();
+  const map = {
+    heat: 'Chauffage',
+    heating: 'Chauffage',
+    cool: 'Climatisation',
+    auto: 'Auto',
+    off: 'Arrêt',
+    idle: 'En veille',
+    on: 'En marche',
+    manual: 'Manuel',
+    eco: 'Éco',
+  };
+  return map[k] || String(raw);
+}
+
+function drawHiloMeterChart(hist, hours, opts = {}) {
   const canvas = $('chart-hilo-meter');
   if (!canvas) return;
   const rect = canvas.getBoundingClientRect();
   if (rect.width <= 10) return;
+
+  const isEstimated = Boolean(opts.isEstimated);
+  const peakWindows = Array.isArray(opts.peakWindows) ? opts.peakWindows : [];
+  const lineColor = isEstimated ? '#fb923c' : '#38bdf8';
 
   const { ctx, w, h } = setCanvasSize(canvas);
   ctx.clearRect(0, 0, w, h);
@@ -10311,7 +10496,13 @@ function drawHiloMeterChart(hist, hours) {
     ctx.fillStyle = '#6b7280';
     ctx.font = '12px Inter, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('Accumulation de l\'historique de puissance du compteur intelligent…', w / 2, h / 2);
+    ctx.fillText(
+      isEstimated
+        ? 'Accumulation de l\'historique de puissance estimée…'
+        : 'Accumulation de l\'historique de puissance du compteur intelligent…',
+      w / 2,
+      h / 2
+    );
     return;
   }
 
@@ -10326,6 +10517,32 @@ function drawHiloMeterChart(hist, hours) {
   const xs = (i) => padL + (i / Math.max(1, plotHist.length - 1)) * (w - padL - padR);
   const yWatts = (v) => (h - padB) - (v / maxW) * (h - padT - padB);
   const baseY = h - padB;
+
+  // Shade active or recent (<48h) Flex D peak event windows that overlap the chart span
+  if (peakWindows.length && plotHist.length >= 2) {
+    const firstTs = plotHist[0].ts || 0;
+    const lastTs = plotHist[plotHist.length - 1].ts || 0;
+    const spanS = Math.max(1, lastTs - firstTs);
+    for (const pw of peakWindows) {
+      if (!pw || pw.endTs <= firstTs || pw.startTs >= lastTs) continue;
+      const x1 = Math.max(padL, padL + ((pw.startTs - firstTs) / spanS) * (w - padL - padR));
+      const x2 = Math.min(w - padR, padL + ((pw.endTs - firstTs) / spanS) * (w - padL - padR));
+      if (x2 > x1 + 1) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
+        ctx.fillRect(x1, padT, x2 - x1, baseY - padT);
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.7)';
+        ctx.fillRect(x1, padT, x2 - x1, 2);
+        if ((x2 - x1) >= 42) {
+          ctx.font = '10px Inter, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = '#fca5a5';
+          ctx.fillText('⚡ Pointe', (x1 + x2) / 2, padT + 13);
+        }
+        ctx.restore();
+      }
+    }
+  }
 
   ctx.strokeStyle = 'rgba(35,42,51,.7)';
   ctx.lineWidth = 1;
@@ -10362,10 +10579,10 @@ function drawHiloMeterChart(hist, hours) {
     ctx.textAlign = 'start';
   }
 
-  drawAreaFill(ctx, powerW, xs, yWatts, baseY, '#38bdf8', 0.20);
-  drawSmoothLine(ctx, powerW, xs, yWatts, '#38bdf8', 2.5);
+  drawAreaFill(ctx, powerW, xs, yWatts, baseY, lineColor, 0.20);
+  drawSmoothLine(ctx, powerW, xs, yWatts, lineColor, 2.5);
 
-  canvas._redraw = () => drawHiloMeterChart(hist, hours);
+  canvas._redraw = () => drawHiloMeterChart(hist, hours, opts);
 
   _attachChartHover(canvas, plotHist, (idx) => {
     const p = plotHist[idx];
@@ -10375,10 +10592,11 @@ function drawHiloMeterChart(hist, hours) {
                   d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
     const pwr = Math.round(p.power_w || 0);
     const nrg = p.energy_wh != null ? (p.energy_wh >= 1000 ? (p.energy_wh / 1000).toFixed(2) + ' kWh' : Math.round(p.energy_wh) + ' Wh') : '—';
+    const label = isEstimated ? 'Puissance estimée (Chalet)' : 'Puissance compteur';
 
     return `
       <div class="cht-ts">${escapeHtml(tsStr)}</div>
-      <div class="cht-row"><i style="background:#38bdf8"></i> Puissance compteur : <b>${pwr.toLocaleString('fr-CA')} W</b></div>
+      <div class="cht-row"><i style="background:${lineColor}"></i> ${label} : <b>${pwr.toLocaleString('fr-CA')} W</b></div>
       <div class="cht-row"><i style="background:transparent; border:1px solid #64748b"></i> Énergie intervalle : <b>${nrg}</b></div>
     `;
   }, () => ({ xs, padL, padR, w, h, baseY, padT, padB }));
@@ -10389,12 +10607,61 @@ async function loadAndDrawHiloMeterChart(force = false) {
   if (!canvas) return;
 
   const meters = (lastStatus && lastStatus.hilo_meters) || lastHiloMeters || [];
-  const locFilter = _hiloSelectedLocation;
+  const challenges = (lastStatus && lastStatus.hilo_challenges) || lastHiloChallenges || [];
+  const locFilter = (_hiloSelectedLocation || 'all').toLowerCase();
   const filteredMeters = (locFilter === 'all')
     ? meters
-    : meters.filter(m => (m.location_id || '').toLowerCase() === locFilter.toLowerCase());
+    : meters.filter(m => (m.location_id || '').toLowerCase() === locFilter);
 
-  const targetMeter = filteredMeters[0] || meters[0];
+  const liveMeter = filteredMeters.find(m => Number(m.power_w) > 0);
+  const titleEl = $('hilo-chart-title');
+  const subEl = $('hilo-chart-sub');
+
+  const nowMs = Date.now();
+  const peakWindows = challenges
+    .filter(c => c && c.is_participating !== false && (locFilter === 'all' || String(c.location_id || '').toLowerCase() === locFilter))
+    .map(c => {
+      const sMs = parseHiloTsMs(c.reduction_start);
+      const eMs = parseHiloTsMs(c.reduction_end) || (sMs != null ? sMs + 4 * 3600 * 1000 : null);
+      if (sMs == null || eMs == null || (nowMs - eMs) > 48 * 3600 * 1000) return null;
+      return { startTs: sMs / 1000, endTs: eMs / 1000 };
+    })
+    .filter(Boolean);
+
+  const hours = _hiloMeterHours || 24;
+  const now = Date.now();
+  let hist = null;
+
+  if (locFilter === 'chalet' && !liveMeter) {
+    if (titleEl) titleEl.textContent = 'Courbe de puissance estimée — Chalet';
+    if (subEl) subEl.textContent = 'Somme estimée des appareils suivis (compteur Hilo hors portée Zigbee)';
+    const cacheKey = `est_chalet_${hours}`;
+    if (!force && _hiloMeterHistData[cacheKey] && (now - _hiloMeterHistData[cacheKey].ts < 45000)) {
+      hist = _hiloMeterHistData[cacheKey].data;
+    } else {
+      try {
+        const r = await fetch(`/api/hilo/history/estimated?location_id=chalet&hours=${hours}`);
+        if (r.ok) {
+          const j = await r.json();
+          hist = j.history || [];
+          _hiloMeterHistData[cacheKey] = { ts: now, data: hist };
+        }
+      } catch (e) {
+        console.warn('Failed to fetch Chalet estimated history:', e);
+      }
+    }
+    drawHiloMeterChart(hist, hours, { isEstimated: true, peakWindows });
+    return;
+  }
+
+  const targetMeter = liveMeter || filteredMeters[0] || meters.find(m => Number(m.power_w) > 0) || meters[0];
+  if (titleEl) {
+    titleEl.textContent = locFilter === 'all'
+      ? 'Courbe de puissance — Compteur Hydro-Québec (Maison)'
+      : `Courbe de puissance — Compteur Hydro-Québec${targetMeter?.location_name ? ' (' + targetMeter.location_name + ')' : ''}`;
+  }
+  if (subEl) subEl.textContent = 'Profil de charge de toute la maison échantillonné chaque minute';
+
   if (!targetMeter || !targetMeter.device_sn) {
     const { ctx, w, h } = setCanvasSize(canvas);
     ctx.clearRect(0, 0, w, h);
@@ -10407,11 +10674,7 @@ async function loadAndDrawHiloMeterChart(force = false) {
   }
 
   const meterSn = targetMeter.device_sn;
-  const hours = _hiloMeterHours || 24;
   const cacheKey = `${meterSn}_${hours}`;
-  const now = Date.now();
-  let hist = null;
-
   if (!force && _hiloMeterHistData[cacheKey] && (now - _hiloMeterHistData[cacheKey].ts < 45000)) {
     hist = _hiloMeterHistData[cacheKey].data;
   } else {
@@ -10427,7 +10690,7 @@ async function loadAndDrawHiloMeterChart(force = false) {
     }
   }
 
-  drawHiloMeterChart(hist, hours);
+  drawHiloMeterChart(hist, hours, { isEstimated: false, peakWindows });
 }
 
 function initHiloTab() {
@@ -10464,16 +10727,17 @@ function initHiloTab() {
       const r = await fetch('/api/hilo/poll', { method: 'POST' });
       if (r.ok) {
         const j = await r.json();
-        if (j.meters) lastHiloMeters = j.meters;
-        if (j.devices) lastHiloDevices = j.devices;
-        if (j.challenges) lastHiloChallenges = j.challenges;
+        if (j.meters) { lastHiloMeters = j.meters; saveStoredCache('hilo_meters', j.meters); }
+        if (j.devices) { lastHiloDevices = j.devices; saveStoredCache('hilo_devices', j.devices); }
+        if (j.challenges) { lastHiloChallenges = j.challenges; saveStoredCache('hilo_challenges', j.challenges); }
         if (lastStatus) {
           lastStatus.hilo_meters = j.meters;
           lastStatus.hilo_devices = j.devices;
           lastStatus.hilo_challenges = j.challenges;
         }
         _lastHiloPollTs = Date.now();
-        renderHiloTab(true);
+        renderHiloTab(false);
+        loadAndDrawHiloMeterChart(true);
       }
     } catch (e) {
       console.warn('Hilo poll error:', e);
@@ -10502,9 +10766,9 @@ async function renderHiloTab(force = false) {
       const r = await fetch('/api/hilo/devices');
       if (r.ok) {
         const j = await r.json();
-        if (j.meters) lastHiloMeters = j.meters;
-        if (j.devices) lastHiloDevices = j.devices;
-        if (j.challenges) lastHiloChallenges = j.challenges;
+        if (j.meters) { lastHiloMeters = j.meters; saveStoredCache('hilo_meters', j.meters); }
+        if (j.devices) { lastHiloDevices = j.devices; saveStoredCache('hilo_devices', j.devices); }
+        if (j.challenges) { lastHiloChallenges = j.challenges; saveStoredCache('hilo_challenges', j.challenges); }
         if (lastStatus) {
           lastStatus.hilo_meters = j.meters;
           lastStatus.hilo_devices = j.devices;
@@ -10537,39 +10801,73 @@ async function renderHiloTab(force = false) {
   }
 
   const locFilter = _hiloSelectedLocation;
-  const filteredMeters = (locFilter === 'all')
+  const normLoc = (locFilter || 'all').toLowerCase();
+  const filteredMeters = (normLoc === 'all')
     ? meters
-    : meters.filter(m => (m.location_id || '').toLowerCase() === locFilter.toLowerCase());
-  const filteredDevices = (locFilter === 'all')
+    : meters.filter(m => (m.location_id || '').toLowerCase() === normLoc);
+  const filteredDevices = (normLoc === 'all')
     ? devices
-    : devices.filter(d => (d.location_id || '').toLowerCase() === locFilter.toLowerCase());
-  const filteredChallenges = (locFilter === 'all')
-    ? challenges
-    : challenges.filter(c => (c.location_id || '').toLowerCase() === locFilter.toLowerCase());
+    : devices.filter(d => (d.location_id || '').toLowerCase() === normLoc);
+
+  const tariffInfo = getHiloTariffDisplay(normLoc, filteredMeters);
+  const relevantCh = selectRelevantHiloChallenge(challenges, normLoc);
 
   const banner = $('hilo-challenge-banner');
+  const idleEl = $('hilo-challenge-idle');
+  const eventEl = $('hilo-challenge-event');
   if (banner) {
-    if (filteredChallenges.length > 0) {
-      const ch = filteredChallenges[0];
-      banner.hidden = false;
+    banner.hidden = false;
+    if (!relevantCh) {
+      banner.className = 'hilo-challenge-banner is-idle';
+      if (idleEl) idleEl.hidden = false;
+      if (eventEl) eventEl.hidden = true;
+      const idleTitle = $('hilo-challenge-idle-title');
+      const idleText = $('hilo-challenge-idle-text');
+      const idleRate = $('hilo-challenge-idle-rate');
+      if (idleTitle) idleTitle.textContent = tariffInfo.isFlexD ? 'Événements de pointe (Tarif Flex D)' : 'Défis Hilo';
+      if (idleText) idleText.textContent = 'Aucun événement de pointe prévu ou récent (48 h)';
+      if (idleRate) {
+        idleRate.textContent = tariffInfo.rateCad != null
+          ? `Tarif actuel : ${fmtCentsKwh(tariffInfo.rateCad)}${tariffInfo.shortLabel ? ' · ' + tariffInfo.shortLabel : ''}`
+          : 'Tarif actif';
+      }
+    } else {
+      const ch = relevantCh;
+      const phase = ch._livePhase || getHiloLivePhase(ch);
+      const isFlexD = Boolean(
+        ch.is_flex_d
+        || String(ch.rate_plan || '').toLowerCase() === 'flex'
+        || tariffInfo.isFlexD
+      );
+      const phaseClass = phase === 'in_progress'
+        ? 'phase-active'
+        : (phase === 'preheat'
+            ? 'phase-preheat'
+            : ((phase === 'completed' || phase === 'recovery') ? 'phase-completed' : 'phase-scheduled'));
+      banner.className = `hilo-challenge-banner ${phaseClass}`;
+      if (idleEl) idleEl.hidden = true;
+      if (eventEl) eventEl.hidden = false;
+
       const periodFr = ch.period === 'am' || ch.period === 'AM' ? 'Matin'
                      : (ch.period === 'pm' || ch.period === 'PM' ? 'Soir' : (ch.period || ''));
       const titleEl = $('hilo-challenge-badge-title');
-      if (titleEl) titleEl.textContent = `DÉFI HILO${periodFr ? ' — ' + periodFr : ''}`;
+      if (titleEl) {
+        const prefix = isFlexD ? 'ÉVÉNEMENT DE POINTE FLEX D' : 'DÉFI HILO';
+        titleEl.textContent = `${prefix}${periodFr ? ' — ' + periodFr : ''}`;
+      }
 
       const tagEl = $('hilo-challenge-progress-tag');
       if (tagEl) {
-        const prog = (ch.progress || 'scheduled').toLowerCase();
-        tagEl.textContent = translateHiloPhase(ch.progress);
-        if (prog.includes('progress') || prog.includes('reduction')) {
+        tagEl.textContent = translateHiloPhase(phase);
+        if (phase === 'in_progress') {
           tagEl.style.background = 'rgba(239,68,68,0.2)';
           tagEl.style.color = '#ef4444';
           tagEl.style.borderColor = 'rgba(239,68,68,0.4)';
-        } else if (prog.includes('preheat') || prog.includes('pre_heat')) {
+        } else if (phase === 'preheat') {
           tagEl.style.background = 'rgba(245,158,11,0.2)';
           tagEl.style.color = '#f59e0b';
           tagEl.style.borderColor = 'rgba(245,158,11,0.4)';
-        } else if (prog.includes('completed')) {
+        } else if (phase === 'completed' || phase === 'recovery') {
           tagEl.style.background = 'rgba(16,185,129,0.2)';
           tagEl.style.color = '#10b981';
           tagEl.style.borderColor = 'rgba(16,185,129,0.4)';
@@ -10596,39 +10894,127 @@ async function renderHiloTab(force = false) {
       }
 
       const locEl = $('hilo-challenge-loc-label');
-      if (locEl) locEl.textContent = `${ch.location_name || ch.location_id || 'Maison'} · Mode ${ch.mode || 'standard'}`;
+      if (locEl) {
+        const locParts = [ch.location_name || ch.location_id || 'Maison'];
+        if ((phase === 'scheduled' || phase === 'preheat') && ch.preheat_start && ch.preheat_end) {
+          try {
+            const ps = new Date(ch.preheat_start).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+            const pe = new Date(ch.preheat_end).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+            locParts.push(`Préchauffage ${ps} – ${pe}`);
+          } catch {}
+        } else if (phase === 'completed' && ch._rE) {
+          const agoH = Math.max(0, Math.round((Date.now() - ch._rE) / 3600000));
+          locParts.push(agoH < 1 ? 'Terminé récemment' : `Terminé il y a ${agoH} h`);
+        } else if (!isFlexD) {
+          locParts.push(`Mode ${ch.mode || 'standard'}`);
+        }
+        locEl.textContent = locParts.join(' · ');
+      }
 
-      const baseEl = $('hilo-challenge-baseline');
-      if (baseEl) baseEl.textContent = `${ch.baseline_kwh != null ? ch.baseline_kwh.toFixed(1) : '—'} kWh`;
+      const s1Lbl = $('hilo-stat-1-label'), s1Val = $('hilo-stat-1-val');
+      const s2Lbl = $('hilo-stat-2-label'), s2Val = $('hilo-stat-2-val');
+      const s3Box = $('hilo-stat-3'), s3Lbl = $('hilo-stat-3-label'), s3Val = $('hilo-stat-3-val');
+      const s4Box = $('hilo-stat-4'), s4Lbl = $('hilo-stat-4-label'), s4Val = $('hilo-stat-4-val');
 
-      const curEl = $('hilo-challenge-current');
-      if (curEl) curEl.textContent = `${ch.current_kwh != null ? ch.current_kwh.toFixed(1) : '—'} kWh`;
+      if (isFlexD) {
+        const pkRate = ch.peak_rate_cad != null ? ch.peak_rate_cad : tariffInfo.peakRateCad;
+        if (s1Lbl) s1Lbl.textContent = 'Tarif de pointe';
+        if (s1Val) s1Val.textContent = fmtCentsKwh(pkRate);
 
-      const rewEl = $('hilo-challenge-reward');
-      if (rewEl) rewEl.textContent = `${ch.reward != null ? (ch.reward > 0 ? '+' : '') + ch.reward.toFixed(2) : '0.00'} $`;
-    } else {
-      banner.hidden = true;
+        const isFuture = phase === 'scheduled' || phase === 'preheat';
+        if (s2Lbl) s2Lbl.textContent = 'Conso. en pointe';
+        if (s2Val) {
+          if (isFuture) {
+            s2Val.textContent = 'À venir';
+          } else if (ch.measured_kwh != null) {
+            const prefix = ch.measured_source === 'estimated' ? '~' : '';
+            s2Val.textContent = `${prefix}${Number(ch.measured_kwh).toFixed(2).replace('.', ',')} kWh`;
+          } else if (ch.current_kwh != null && ch.current_kwh > 0) {
+            s2Val.textContent = `${Number(ch.current_kwh).toFixed(2).replace('.', ',')} kWh`;
+          } else {
+            s2Val.textContent = '—';
+          }
+        }
+
+        if (s3Lbl) s3Lbl.textContent = 'Coût estimé';
+        if (s3Box) {
+          s3Box.classList.remove('highlight');
+          s3Box.classList.toggle('cost-warn', !isFuture && ch.estimated_peak_cost_cad != null);
+        }
+        if (s3Val) {
+          if (isFuture) {
+            s3Val.textContent = '—';
+          } else if (ch.estimated_peak_cost_cad != null) {
+            s3Val.textContent = `${Number(ch.estimated_peak_cost_cad).toFixed(2).replace('.', ',')} $`;
+          } else {
+            s3Val.textContent = '—';
+          }
+        }
+
+        if (s4Box) {
+          if (ch.reduction_percent != null) {
+            s4Box.hidden = false;
+            if (s4Lbl) s4Lbl.textContent = 'Réduction Hilo';
+            if (s4Val) s4Val.textContent = `${Math.round(Number(ch.reduction_percent))} %`;
+          } else {
+            s4Box.hidden = true;
+          }
+        }
+      } else {
+        if (s1Lbl) s1Lbl.textContent = 'Objectif de base';
+        if (s1Val) s1Val.textContent = ch.baseline_kwh != null ? `${Number(ch.baseline_kwh).toFixed(1)} kWh` : '—';
+
+        const measKwh = ch.measured_kwh != null ? ch.measured_kwh : ch.current_kwh;
+        if (s2Lbl) s2Lbl.textContent = 'Conso. mesurée';
+        if (s2Val) s2Val.textContent = measKwh != null ? `${Number(measKwh).toFixed(1)} kWh` : '—';
+
+        if (s3Lbl) s3Lbl.textContent = 'Récompense';
+        if (s3Box) {
+          s3Box.classList.remove('cost-warn');
+          s3Box.classList.add('highlight');
+        }
+        if (s3Val) {
+          s3Val.textContent = ch.reward != null
+            ? `${ch.reward > 0 ? '+' : ''}${Number(ch.reward).toFixed(2)} $`
+            : '—';
+        }
+        if (s4Box) s4Box.hidden = true;
+      }
     }
   }
 
   let totalW = 0;
   let totalTodayKwh = 0;
+  let totalTodayCost = 0;
+  let hasTodayCost = false;
   let hasOnlineMeter = false;
-  let channel = null;
+  let liveChannel = null;
 
   filteredMeters.forEach(m => {
-    totalW += (m.power_w || 0);
-    if (m.today_kwh != null) totalTodayKwh += m.today_kwh;
+    const pwr = Number(m.power_w || 0);
+    totalW += pwr;
+    const isLiveM = pwr > 0 || (m.today_kwh != null && Number(m.today_kwh) > 0);
+    if (isLiveM && m.today_kwh != null) totalTodayKwh += Number(m.today_kwh);
+    if (isLiveM && m.today_cost_cad != null) {
+      totalTodayCost += Number(m.today_cost_cad);
+      hasTodayCost = true;
+    }
     if (m.online) hasOnlineMeter = true;
-    if (m.zigbee_channel) channel = m.zigbee_channel;
+    if (pwr > 0 && m.zigbee_channel) liveChannel = m.zigbee_channel;
   });
 
   const disagg = typeof computeWholeHomePowerBreakdown === 'function'
     ? computeWholeHomePowerBreakdown(locFilter)
     : null;
-  const normLoc = (locFilter || 'all').toLowerCase();
   const hasLiveMeterReading = disagg ? disagg.hasLiveMeter : (totalW > 0);
   const heroWatts = disagg ? disagg.effectiveTotalW : Math.round(totalW);
+
+  const kpiPowerLabel = $('hilo-kpi-power-label');
+  if (kpiPowerLabel) {
+    if (normLoc === 'maison') kpiPowerLabel.textContent = 'Puissance instantanée — Maison';
+    else if (normLoc === 'chalet') kpiPowerLabel.textContent = 'Puissance estimée — Chalet';
+    else kpiPowerLabel.textContent = 'Puissance totale — Maison + Chalet';
+  }
 
   const kpiPower = $('hilo-kpi-power');
   if (kpiPower) {
@@ -10666,26 +11052,55 @@ async function renderHiloTab(force = false) {
   }
 
   const kpiToday = $('hilo-kpi-today');
+  const kpiTodayUnit = $('hilo-kpi-today-unit');
+  const kpiTodaySub = $('hilo-kpi-today-sub');
   if (kpiToday) kpiToday.textContent = hasLiveMeterReading ? totalTodayKwh.toFixed(2) : '—';
+  if (kpiTodayUnit) kpiTodayUnit.hidden = !hasLiveMeterReading;
+  if (kpiTodaySub) {
+    if (!hasLiveMeterReading) {
+      kpiTodaySub.textContent = 'Compteur hors portée Zigbee';
+    } else if (hasTodayCost) {
+      const maisonOnlyNote = (normLoc === 'all' && !disagg?.chaletHasLiveMeter) ? ' · Maison seul.' : '';
+      const planTag = tariffInfo.isFlexD ? 'Tarif Flex D' : 'Énergie cumulée';
+      kpiTodaySub.textContent = `~${totalTodayCost.toFixed(2).replace('.', ',')} $ est.${maisonOnlyNote} · ${planTag}`;
+    } else {
+      kpiTodaySub.textContent = 'Énergie cumulée';
+    }
+  }
 
   const kpiStatus = $('hilo-kpi-status');
+  const kpiStatusSub = $('hilo-kpi-status-sub');
   if (kpiStatus) {
     if (filteredMeters.length > 0) {
       if (!hasLiveMeterReading) {
         kpiStatus.textContent = 'Hors portée (Estimation)';
         kpiStatus.style.color = '#fb923c';
+        if (kpiStatusSub) kpiStatusSub.textContent = 'Passerelle en ligne · compteur trop loin';
       } else {
-        kpiStatus.textContent = hasOnlineMeter ? (channel ? `Connecté (Canal ${channel})` : 'Connecté') : 'Déconnecté';
+        kpiStatus.textContent = hasOnlineMeter ? (liveChannel ? `Connecté (Canal ${liveChannel})` : 'Connecté') : 'Déconnecté';
         kpiStatus.style.color = hasOnlineMeter ? 'var(--accent, #10b981)' : 'var(--red, #ef4444)';
+        if (kpiStatusSub) {
+          kpiStatusSub.textContent = (normLoc === 'all' && !disagg?.chaletHasLiveMeter)
+            ? 'Maison en ligne · Chalet hors portée'
+            : 'Zigbee SEP Hydro-Québec';
+        }
       }
     } else {
       kpiStatus.textContent = 'Aucun compteur';
       kpiStatus.style.color = 'var(--text-dim, #94a3b8)';
+      if (kpiStatusSub) kpiStatusSub.textContent = 'Zigbee SEP Hydro-Québec';
     }
   }
 
   const kpiDevicesCount = $('hilo-kpi-devices-count');
+  const kpiDevicesSub = $('hilo-kpi-devices-sub');
   if (kpiDevicesCount) kpiDevicesCount.textContent = filteredDevices.length;
+  if (kpiDevicesSub) {
+    const onlineDevCount = filteredDevices.filter(d => d.online).length;
+    kpiDevicesSub.textContent = filteredDevices.length
+      ? `${onlineDevCount}/${filteredDevices.length} en ligne · réseau Zigbee`
+      : 'Connectés au réseau Zigbee';
+  }
 
   if (typeof renderHiloDisaggregation === 'function') {
     renderHiloDisaggregation(locFilter);
@@ -10708,7 +11123,7 @@ async function renderHiloTab(force = false) {
       <div class="hilo-empty-card">
         <div style="font-size:36px">⚡</div>
         <h3>Passerelle Hilo non configurée</h3>
-        <p>Connectez votre passerelle Hilo dans l'onglet Paramètres pour suivre la puissance instantanée de votre compteur intelligent Hydro-Québec et surveiller les événements Défi Hilo.</p>
+        <p>Connectez votre passerelle Hilo dans l'onglet Paramètres pour suivre la puissance instantanée de votre compteur intelligent Hydro-Québec et surveiller les événements de pointe.</p>
         <button class="btn btn-primary" onclick="switchTab('settings'); selectSettingsSubtab('integrations'); document.getElementById('settings-card-hilo')?.classList.remove('collapsed'); document.getElementById('settings-card-hilo')?.scrollIntoView({behavior:'smooth'});">
           Configurer Hilo dans Paramètres
         </button>
@@ -10728,6 +11143,9 @@ async function renderHiloTab(force = false) {
       : 0;
     const displayPwrStr = isZeroMeter ? `~${locEstW.toLocaleString('fr-CA')}` : rawPwr.toLocaleString('fr-CA');
     const today = !isZeroMeter && m.today_kwh != null ? m.today_kwh.toFixed(2) : '—';
+    const todayCostSub = !isZeroMeter && m.today_cost_cad != null
+      ? `Aujourd'hui · ~${Number(m.today_cost_cad).toFixed(2).replace('.', ',')} $ est.`
+      : (isZeroMeter ? 'Compteur hors portée' : "Aujourd'hui");
     html += `
       <div class="hilo-meter-card" style="${isZeroMeter ? 'border-color:rgba(251,146,60,0.35);' : ''}">
         <div class="hilo-meter-header">
@@ -10746,12 +11164,12 @@ async function renderHiloTab(force = false) {
           </div>
           <div style="text-align:right">
             <div class="hilo-meter-today" style="font-size:18px; font-weight:600; color:var(--text)">${today} <small style="font-size:12px; font-weight:400; color:var(--text-dim)">${today === '—' ? '' : 'kWh'}</small></div>
-            <span class="hint" style="font-size:11px">${isZeroMeter ? 'Compteur hors portée' : "Aujourd'hui"}</span>
+            <span class="hint" style="font-size:11px">${escapeHtml(todayCostSub)}</span>
           </div>
         </div>
         <div class="hilo-meter-meta">
           <span>Lieu : <b>${escapeHtml(m.location_name || m.location_id || 'Maison')}</b></span>
-          <span>Source : <b>${isZeroMeter ? 'Appareils suivis (passerelle hors portée du compteur)' : `Zigbee SEP (Canal ${m.zigbee_channel || '15'})`}</b></span>
+          <span>Source : <b>${isZeroMeter ? 'Appareils suivis (passerelle hors portée du compteur)' : (m.zigbee_channel ? `Zigbee SEP (Canal ${m.zigbee_channel})` : 'Zigbee SEP')}</b></span>
         </div>
       </div>
     `;
@@ -10759,17 +11177,19 @@ async function renderHiloTab(force = false) {
 
   filteredDevices.forEach(d => {
     const pwr = d.power_w != null ? Math.round(d.power_w) : null;
+    const typeFr = translateHiloDeviceType(d.device_type);
+    const modeFr = d.mode ? translateHiloMode(d.mode) : '';
     html += `
       <div class="hilo-dev-card">
         <div class="hilo-dev-header">
           <span class="hilo-dev-name">${escapeHtml(d.name || d.device_sn)}</span>
-          <span class="hilo-dev-type">${escapeHtml(d.device_type || 'Appareil')}</span>
+          <span class="hilo-dev-type">${escapeHtml(typeFr)}</span>
         </div>
         <div class="hilo-dev-stats">
           ${pwr != null ? `<span>⚡ ${pwr} W</span>` : ''}
           ${d.temp_c != null ? `<span>🌡️ ${formatTemp(d.temp_c, 1)}</span>` : ''}
           ${d.setpoint_c != null ? `<span>🎯 ${formatTemp(d.setpoint_c, 1)}</span>` : ''}
-          ${d.mode ? `<span>⚙️ ${escapeHtml(d.mode)}</span>` : ''}
+          ${modeFr ? `<span>⚙️ ${escapeHtml(modeFr)}</span>` : ''}
         </div>
         <div class="hint" style="font-size:11px; display:flex; justify-content:space-between">
           <span>${escapeHtml(d.location_name || d.location_id || '')}</span>
@@ -22486,11 +22906,20 @@ function renderHomeOverviewTab() {
       }
     });
     fChallenges.forEach(ch => {
-      const prog = (ch.progress || '').toLowerCase();
-      if (prog && prog !== 'completed' && prog !== 'cancelled') {
+      if (!ch || ch.is_participating === false) return;
+      const nowMs = Date.now();
+      const rS = parseHiloTsMs(ch.reduction_start);
+      const rE = parseHiloTsMs(ch.reduction_end) || (rS != null ? rS + 4 * 3600 * 1000 : null);
+      if (rS == null || rE == null) return;
+      if ((rS - nowMs) > 48 * 3600 * 1000) return;
+      const phase = getHiloLivePhase(ch, nowMs);
+      if (phase === 'scheduled' || phase === 'preheat' || phase === 'in_progress' || phase === 'recovery') {
+        const label = (ch.is_flex_d || String(ch.rate_plan || '').toLowerCase() === 'flex')
+          ? 'Pointe Flex D'
+          : 'Défi Hilo';
         alerts.push({
           level: 'hilo',
-          text: `⚡ Défi Hilo (${translateHiloPhase(ch.progress)}) : ${ch.location_name || ch.location_id || ''}`,
+          text: `⚡ ${label} (${translateHiloPhase(phase)}) : ${ch.location_name || ch.location_id || ''}`,
           tab: 'hilo',
         });
       }

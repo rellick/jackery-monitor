@@ -41,12 +41,21 @@ import logging
 import os
 import re
 import threading
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 log = logging.getLogger("cost")
 
 COST_PATH = os.environ.get("JACKERY_COST_FILE", "/data/cost.json")
+
+# Official Hydro-Québec residential rates effective April 1, 2026 (CAD / kWh)
+FLEX_D_PEAK_RATE = 0.46463         # 46,463 ¢/kWh — winter peak events only (Dec 1 – Mar 31)
+FLEX_D_WINTER_TIER1_RATE = 0.04886 # 4,886 ¢/kWh  — winter off-peak, first 40 kWh/day
+FLEX_D_WINTER_TIER2_RATE = 0.09103 # 9,103 ¢/kWh  — winter off-peak, > 40 kWh/day
+TARIF_D_TIER1_RATE = 0.07065       # 7,065 ¢/kWh  — summer / base first 40 kWh/day
+TARIF_D_TIER2_RATE = 0.11142       # 11,142 ¢/kWh — summer / base > 40 kWh/day
+HQ_DAILY_TIER_THRESHOLD_KWH = 40.0
 
 DEFAULT_PLAN: dict[str, Any] = {
     "type": "flat",
@@ -66,27 +75,16 @@ PRESETS: dict[str, dict[str, Any]] = {
             "holiday_calendar": "CA-QC",
             "tier": "tier2",
             "tier_label": "2e tranche (> 40 kWh/jour)",
-            "daily_threshold_kwh": 40.0,
+            "daily_threshold_kwh": HQ_DAILY_TIER_THRESHOLD_KWH,
+            "dynamic_peak": True,
+            "peak_rate": FLEX_D_PEAK_RATE,
+            "peak_label": "Événement de pointe Flex D",
             "tou_rates": [
-                # WINTER (Dec 1 – Mar 31) — 2nd tier rates (> 40 kWh/jour)
-                {"start_hour": 6, "end_hour": 10, "rate": 0.55832,
-                 "label": "Pointe hivernale (matin)", "months": [12, 1, 2, 3],
-                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                {"start_hour": 16, "end_hour": 20, "rate": 0.55832,
-                 "label": "Pointe hivernale (soir)", "months": [12, 1, 2, 3],
-                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                {"start_hour": 0, "end_hour": 6, "rate": 0.09103,
+                # WINTER (Dec 1 – Mar 31) — off-peak base rate; peak_rate applies only during Hilo peak events
+                {"start_hour": 0, "end_hour": 24, "rate": FLEX_D_WINTER_TIER2_RATE,
                  "label": "Hors pointe hivernal (2e tranche)", "months": [12, 1, 2, 3]},
-                {"start_hour": 10, "end_hour": 16, "rate": 0.09103,
-                 "label": "Hors pointe hivernal (2e tranche)", "months": [12, 1, 2, 3],
-                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                {"start_hour": 20, "end_hour": 24, "rate": 0.09103,
-                 "label": "Hors pointe hivernal (2e tranche)", "months": [12, 1, 2, 3]},
-                {"start_hour": 6, "end_hour": 20, "rate": 0.09103,
-                 "label": "Fin de sem. / férié hivernal (2e tranche)", "months": [12, 1, 2, 3],
-                 "weekdays": [6, 7], "holidays": "include"},
                 # SUMMER / NON-WINTER (Apr 1 – Nov 30) — 2nd tier Tarif D (> 40 kWh/jour)
-                {"start_hour": 0, "end_hour": 24, "rate": 0.10652,
+                {"start_hour": 0, "end_hour": 24, "rate": TARIF_D_TIER2_RATE,
                  "label": "Tarif estival (2e tranche)", "months": [4, 5, 6, 7, 8, 9, 10, 11]},
             ],
         },
@@ -99,25 +97,16 @@ PRESETS: dict[str, dict[str, Any]] = {
             "holiday_calendar": "CA-QC",
             "tier": "tier1",
             "tier_label": "1re tranche (bloc patrimonial ≤ 40 kWh/jour)",
-            "daily_threshold_kwh": 40.0,
+            "daily_threshold_kwh": HQ_DAILY_TIER_THRESHOLD_KWH,
+            "dynamic_peak": True,
+            "peak_rate": FLEX_D_PEAK_RATE,
+            "peak_label": "Événement de pointe Flex D",
             "tou_rates": [
-                {"start_hour": 6, "end_hour": 10, "rate": 0.55832,
-                 "label": "Pointe hivernale (matin)", "months": [12, 1, 2, 3],
-                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                {"start_hour": 16, "end_hour": 20, "rate": 0.55832,
-                 "label": "Pointe hivernale (soir)", "months": [12, 1, 2, 3],
-                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                {"start_hour": 0, "end_hour": 6, "rate": 0.04886,
+                # WINTER (Dec 1 – Mar 31) — off-peak 1st tier; peak_rate applies only during Hilo peak events
+                {"start_hour": 0, "end_hour": 24, "rate": FLEX_D_WINTER_TIER1_RATE,
                  "label": "Hors pointe hivernal (1re tranche)", "months": [12, 1, 2, 3]},
-                {"start_hour": 10, "end_hour": 16, "rate": 0.04886,
-                 "label": "Hors pointe hivernal (1re tranche)", "months": [12, 1, 2, 3],
-                 "weekdays": [1, 2, 3, 4, 5], "holidays": "exclude"},
-                {"start_hour": 20, "end_hour": 24, "rate": 0.04886,
-                 "label": "Hors pointe hivernal (1re tranche)", "months": [12, 1, 2, 3]},
-                {"start_hour": 6, "end_hour": 20, "rate": 0.04886,
-                 "label": "Fin de sem. / férié hivernal (1re tranche)", "months": [12, 1, 2, 3],
-                 "weekdays": [6, 7], "holidays": "include"},
-                {"start_hour": 0, "end_hour": 24, "rate": 0.07065,
+                # SUMMER / NON-WINTER (Apr 1 – Nov 30) — 1st tier Tarif D (≤ 40 kWh/jour)
+                {"start_hour": 0, "end_hour": 24, "rate": TARIF_D_TIER1_RATE,
                  "label": "Tarif estival (1re tranche)", "months": [4, 5, 6, 7, 8, 9, 10, 11]},
             ],
         },
@@ -126,22 +115,22 @@ PRESETS: dict[str, dict[str, Any]] = {
         "label": "Hydro-Québec Tarif D (2e tranche — tarif suivant > 40 kWh/j)",
         "plan": {
             "type": "flat",
-            "rate_per_kwh": 0.10652,
+            "rate_per_kwh": TARIF_D_TIER2_RATE,
             "currency": "CAD",
             "tier": "tier2",
             "tier_label": "2e tranche (> 40 kWh/jour)",
-            "daily_threshold_kwh": 40.0,
+            "daily_threshold_kwh": HQ_DAILY_TIER_THRESHOLD_KWH,
         },
     },
     "hq-tarif-d-patrimonial": {
         "label": "Hydro-Québec Tarif D (1re tranche — bloc patrimonial ≤ 40 kWh/j)",
         "plan": {
             "type": "flat",
-            "rate_per_kwh": 0.07065,
+            "rate_per_kwh": TARIF_D_TIER1_RATE,
             "currency": "CAD",
             "tier": "tier1",
             "tier_label": "1re tranche (bloc patrimonial ≤ 40 kWh/jour)",
-            "daily_threshold_kwh": 40.0,
+            "daily_threshold_kwh": HQ_DAILY_TIER_THRESHOLD_KWH,
         },
     },
     "hq-tarif-d-tdt": {
@@ -491,6 +480,18 @@ def _validate(plan: dict[str, Any]) -> dict[str, Any] | None:
                 out_plan["daily_threshold_kwh"] = float(plan["daily_threshold_kwh"])
             except (ValueError, TypeError):
                 pass
+        if "dynamic_peak" in plan and plan.get("dynamic_peak") is not None:
+            out_plan["dynamic_peak"] = bool(plan["dynamic_peak"])
+        if plan.get("peak_rate") is not None:
+            try:
+                pr = float(plan["peak_rate"])
+            except (TypeError, ValueError):
+                return None
+            if not 0 <= pr <= 5.0:
+                return None
+            out_plan["peak_rate"] = pr
+        if plan.get("peak_label"):
+            out_plan["peak_label"] = str(plan["peak_label"])[:48]
         if plan.get("holiday_calendar"):
             out_plan["holiday_calendar"] = str(plan["holiday_calendar"])[:32]
         if plan.get("holidays"):
@@ -509,6 +510,36 @@ def _validate(plan: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _clone_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    return json.loads(json.dumps(plan))
+
+
+def _migrate_legacy_flex_d(data: Any) -> Any:
+    """Upgrade saved legacy Flex D preset plans (static weekday 55.832¢ peak)
+    to the dynamic-peak April 2026 schedule (46.463¢ during Hilo events only)."""
+    if not isinstance(data, dict) or data.get("type") != "tou":
+        return data
+    if (data.get("currency") or "").upper() != "CAD" or data.get("dynamic_peak"):
+        return data
+    slots = data.get("tou_rates")
+    if not isinstance(slots, list) or not slots:
+        return data
+    has_legacy_peak = any(
+        abs(float(s.get("rate") or 0) - 0.55832) < 1e-5
+        and "pointe hivernale" in str(s.get("label") or "").lower()
+        for s in slots if isinstance(s, dict)
+    )
+    if not has_legacy_peak:
+        return data
+    labels_lower = " ".join(str(s.get("label") or "").lower() for s in slots if isinstance(s, dict))
+    tier = str(data.get("tier") or "").lower()
+    if tier == "tier1" or "1re tranche" in labels_lower:
+        return _clone_plan(PRESETS["hq-tarif-flex-d-patrimonial"]["plan"])
+    if tier == "tier2" or "2e tranche" in labels_lower:
+        return _clone_plan(PRESETS["hq-tarif-flex-d"]["plan"])
+    return data
+
+
 def get_plan() -> dict[str, Any]:
     """Load the saved plan or fall back to DEFAULT_PLAN."""
     with _lock:
@@ -520,6 +551,7 @@ def get_plan() -> dict[str, Any]:
         except Exception as e:
             log.warning("cost plan unreadable (%s); using default", e)
             return dict(DEFAULT_PLAN)
+    data = _migrate_legacy_flex_d(data)
     validated = _validate(data)
     return validated or dict(DEFAULT_PLAN)
 
@@ -592,16 +624,90 @@ def slot_matches(slot: dict[str, Any], dt: datetime, plan: dict[str, Any]) -> bo
     return _hour_in_slot(dt.hour, int(slot["start_hour"]), int(slot["end_hour"]))
 
 
+def _parse_peak_ts(val: Any) -> float | None:
+    """Parse a float epoch timestamp or ISO-8601 UTC string into unix seconds."""
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    try:
+        s = str(val).strip()
+        if not s:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        try:
+            return float(val)
+        except Exception:
+            return None
+
+
+def extract_peak_windows(peak_events: Any) -> list[tuple[float, float]]:
+    """Normalize peak event windows (tuples or Hilo challenge dicts) to sorted [(start_ts, end_ts)]."""
+    if not peak_events:
+        return []
+    windows: list[tuple[float, float]] = []
+    for ev in peak_events:
+        if isinstance(ev, (tuple, list)) and len(ev) >= 2:
+            s = _parse_peak_ts(ev[0])
+            e = _parse_peak_ts(ev[1])
+            if s is not None and e is not None and e > s:
+                windows.append((s, e))
+        elif isinstance(ev, dict):
+            if ev.get("is_participating") is False:
+                continue
+            phases = ev.get("phases") if isinstance(ev.get("phases"), dict) else {}
+            s = _parse_peak_ts(
+                ev.get("reduction_start_ts")
+                or ev.get("reduction_start")
+                or phases.get("reduction_start_ts")
+                or phases.get("reduction_start")
+                or phases.get("reductionStartDateUTC")
+            )
+            e = _parse_peak_ts(
+                ev.get("reduction_end_ts")
+                or ev.get("reduction_end")
+                or phases.get("reduction_end_ts")
+                or phases.get("reduction_end")
+                or phases.get("reductionEndDateUTC")
+            )
+            if s is not None:
+                if e is None:
+                    e = s + 4 * 3600
+                if e > s:
+                    windows.append((s, e))
+    windows.sort()
+    return windows
+
+
+def is_in_peak_window(ts: float, windows: list[tuple[float, float]]) -> bool:
+    """Return True if `ts` falls inside any [start_ts, end_ts) dynamic peak window."""
+    return any(s <= ts < e for s, e in windows)
+
+
 def rate_at(plan: dict[str, Any], ts: float,
-            tz_offset_seconds: int = 0) -> float:
+            tz_offset_seconds: int = 0,
+            *,
+            peak_events: Any = None) -> float:
     """Return $/kWh active at the given timestamp.
 
     `tz_offset_seconds` shifts the timestamp before extracting the hour
     so TOU slots are evaluated in the device's local time, not UTC.
+    When `plan` enables `dynamic_peak` and `peak_events` are supplied,
+    `peak_rate` overrides the base TOU slots during matching event windows.
     """
     if plan.get("type") == "flat":
         return float(plan.get("rate_per_kwh") or 0)
     if plan.get("type") == "tou":
+        if plan.get("dynamic_peak") and plan.get("peak_rate") is not None and peak_events:
+            windows = extract_peak_windows(peak_events)
+            if windows and is_in_peak_window(float(ts), windows):
+                return float(plan["peak_rate"])
         local = datetime.fromtimestamp(ts + tz_offset_seconds, tz=timezone.utc)
         for slot in plan.get("tou_rates") or []:
             if slot_matches(slot, local, plan):
@@ -717,7 +823,8 @@ def compute_savings(history: list[dict[str, Any]],
                     plan: dict[str, Any] | None = None,
                     tz_offset_seconds: int = 0,
                     mode: str = "battery",
-                    capacity_wh: float = 1264.0) -> dict[str, Any]:
+                    capacity_wh: float = 1264.0,
+                    peak_events: Any = None) -> dict[str, Any]:
     """Walk hourly buckets, integrate savings/cost in dollars.
 
     Output-based model: each Wh leaving the battery would have been
@@ -734,6 +841,7 @@ def compute_savings(history: list[dict[str, Any]],
         cost without inflating net savings.
     """
     plan = plan or get_plan()
+    windows = extract_peak_windows(peak_events)
     tagged = tag_passthrough(history, capacity_wh)
     saved_dollars = 0.0
     grid_cost_dollars = 0.0
@@ -745,7 +853,7 @@ def compute_savings(history: list[dict[str, Any]],
         ts = row.get("ts")
         if ts is None:
             continue
-        rate = rate_at(plan, float(ts), tz_offset_seconds)
+        rate = rate_at(plan, float(ts), tz_offset_seconds, peak_events=windows)
         bat_out_wh = float(row.get("battery_out_wh") or 0.0)
         pt_wh = float(row.get("passthrough_wh") or 0.0)
         solar_kwh = float(row.get("solar_wh") or 0.0) / 1000.0
@@ -795,9 +903,11 @@ def cost_breakdown(history: list[dict[str, Any]],
                    tz_offset_seconds: int = 0,
                    group_by: str = "day",
                    mode: str = "battery",
-                   capacity_wh: float = 1264.0) -> list[dict[str, Any]]:
+                   capacity_wh: float = 1264.0,
+                   peak_events: Any = None) -> list[dict[str, Any]]:
     """Group energy rows into day, week, month, or year buckets with financial metrics."""
     plan = plan or get_plan()
+    windows = extract_peak_windows(peak_events)
     tagged = tag_passthrough(history, capacity_wh)
     groups: dict[str, dict[str, Any]] = {}
 
@@ -830,7 +940,7 @@ def cost_breakdown(history: list[dict[str, Any]],
             key = local_dt.strftime("%Y-%m-%d")
             label = f"{local_dt.day} {_MONTHS_SHORT_FR[local_dt.month]} {local_dt.year}"
 
-        rate = rate_at(plan, float(ts), tz_offset_seconds)
+        rate = rate_at(plan, float(ts), tz_offset_seconds, peak_events=windows)
         bat_out_wh = float(row.get("battery_out_wh") or 0.0)
         pt_wh = float(row.get("passthrough_wh") or 0.0)
         solar_kwh = float(row.get("solar_wh") or 0.0) / 1000.0
@@ -913,7 +1023,8 @@ def tou_distribution(history: list[dict[str, Any]],
                      plan: dict[str, Any] | None = None,
                      tz_offset_seconds: int = 0,
                      mode: str = "battery",
-                     capacity_wh: float = 1264.0) -> dict[str, Any]:
+                     capacity_wh: float = 1264.0,
+                     peak_events: Any = None) -> dict[str, Any]:
     """Calculate energy distribution across TOU rate tiers."""
     plan = plan or get_plan()
     if plan.get("type") != "tou":
@@ -925,6 +1036,7 @@ def tou_distribution(history: list[dict[str, Any]],
             "currency": plan.get("currency", "USD"),
         }
 
+    windows = extract_peak_windows(peak_events)
     tagged = tag_passthrough(history, capacity_wh)
     slots = plan.get("tou_rates") or []
     tier_map: dict[tuple[float, str], dict[str, Any]] = {}
@@ -942,6 +1054,21 @@ def tou_distribution(history: list[dict[str, Any]],
                 "avoided_cost": 0.0,
             }
 
+    is_dyn_peak = bool(plan.get("dynamic_peak") and plan.get("peak_rate") is not None)
+    dyn_peak_rate = float(plan["peak_rate"]) if is_dyn_peak else 0.0
+    dyn_peak_label = str(plan.get("peak_label") or "Événement de pointe Flex D")
+    if is_dyn_peak:
+        pk = (dyn_peak_rate, dyn_peak_label)
+        if pk not in tier_map:
+            tier_map[pk] = {
+                "rate": dyn_peak_rate,
+                "label": dyn_peak_label,
+                "charged_kwh": 0.0,
+                "discharged_kwh": 0.0,
+                "charged_cost": 0.0,
+                "avoided_cost": 0.0,
+            }
+
     total_charged = 0.0
     total_discharged = 0.0
 
@@ -949,20 +1076,25 @@ def tou_distribution(history: list[dict[str, Any]],
         ts = row.get("ts")
         if ts is None:
             continue
-        local = datetime.fromtimestamp(float(ts) + tz_offset_seconds, tz=timezone.utc)
-        matched_slot = None
-        for slot in slots:
-            if slot_matches(slot, local, plan):
-                matched_slot = slot
-                break
+        if is_dyn_peak and windows and is_in_peak_window(float(ts), windows):
+            rate = dyn_peak_rate
+            k = (dyn_peak_rate, dyn_peak_label)
+            tier = tier_map.get(k)
+        else:
+            local = datetime.fromtimestamp(float(ts) + tz_offset_seconds, tz=timezone.utc)
+            matched_slot = None
+            for slot in slots:
+                if slot_matches(slot, local, plan):
+                    matched_slot = slot
+                    break
 
-        if not matched_slot:
-            continue
+            if not matched_slot:
+                continue
 
-        rate = float(matched_slot.get("rate") or 0)
-        label = str(matched_slot.get("label") or f"{rate:.3f}")
-        k = (rate, label)
-        tier = tier_map.get(k)
+            rate = float(matched_slot.get("rate") or 0)
+            label = str(matched_slot.get("label") or f"{rate:.3f}")
+            k = (rate, label)
+            tier = tier_map.get(k)
         if not tier:
             continue
 
@@ -1036,16 +1168,18 @@ def cost_history_timeseries(history: list[dict[str, Any]],
                             plan: dict[str, Any] | None = None,
                             tz_offset_seconds: int = 0,
                             mode: str = "battery",
-                            capacity_wh: float = 1264.0) -> list[dict[str, Any]]:
+                            capacity_wh: float = 1264.0,
+                            peak_events: Any = None) -> list[dict[str, Any]]:
     """Transform energy history into time-series cost points for charting."""
     plan = plan or get_plan()
+    windows = extract_peak_windows(peak_events)
     tagged = tag_passthrough(history, capacity_wh)
     out = []
     for row in tagged:
         ts = row.get("ts")
         if ts is None:
             continue
-        rate = rate_at(plan, float(ts), tz_offset_seconds)
+        rate = rate_at(plan, float(ts), tz_offset_seconds, peak_events=windows)
         bat_out_wh = float(row.get("battery_out_wh") or 0.0)
         pt_wh = float(row.get("passthrough_wh") or 0.0)
         solar_kwh = float(row.get("solar_wh") or 0.0) / 1000.0
@@ -1084,33 +1218,162 @@ def lifetime_savings(history: list[dict[str, Any]],
                      plan: dict[str, Any] | None = None,
                      tz_offset_seconds: int = 0,
                      mode: str = "battery",
-                     capacity_wh: float = 1264.0) -> dict[str, Any]:
+                     capacity_wh: float = 1264.0,
+                     peak_events: Any = None) -> dict[str, Any]:
     """Alias for compute_savings — same math, just intended over the whole
     sample history. Kept separate so callers self-document intent."""
-    return compute_savings(history, plan, tz_offset_seconds, mode=mode, capacity_wh=capacity_wh)
+    return compute_savings(history, plan, tz_offset_seconds, mode=mode,
+                           capacity_wh=capacity_wh, peak_events=peak_events)
 
 
 def today_savings(history_today: list[dict[str, Any]],
                   plan: dict[str, Any] | None = None,
                   tz_offset_seconds: int = 0,
                   mode: str = "battery",
-                  capacity_wh: float = 1264.0) -> dict[str, Any]:
+                  capacity_wh: float = 1264.0,
+                  peak_events: Any = None) -> dict[str, Any]:
     """Caller passes only today's hourly buckets (server filters by
     _start_of_day). Same math."""
-    return compute_savings(history_today, plan, tz_offset_seconds, mode=mode, capacity_wh=capacity_wh)
+    return compute_savings(history_today, plan, tz_offset_seconds, mode=mode,
+                           capacity_wh=capacity_wh, peak_events=peak_events)
+
+
+def estimate_daily_meter_cost(
+    hourly_rows: list[dict[str, Any]],
+    *,
+    plan_id: str | None = None,
+    plan: dict[str, Any] | None = None,
+    tz_offset_seconds: int = 0,
+    peak_events: Any = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Estimate whole-home daily energy cost (CAD) from hourly smart-meter rows.
+
+    Handles Hydro-Québec's 40 kWh/day two-tier split on Tarif Flex D and Tarif D,
+    pricing Flex D peak event kWh separately at `peak_rate` (46.463 ¢/kWh).
+    """
+    if plan is None:
+        if plan_id and plan_id in PRESETS:
+            resolved_plan = PRESETS[plan_id]["plan"]
+        else:
+            resolved_plan = get_plan()
+    else:
+        resolved_plan = plan
+
+    windows = extract_peak_windows(peak_events)
+    now = float(now_ts if now_ts is not None else time.time())
+    local_now = datetime.fromtimestamp(now + tz_offset_seconds, tz=timezone.utc)
+
+    pid_norm = (plan_id or "").strip().lower()
+    is_flex_d = bool(pid_norm.startswith("hq-tarif-flex-d") or resolved_plan.get("dynamic_peak"))
+    is_hq_tiered = bool(
+        is_flex_d
+        or pid_norm in ("hq-tarif-d", "hq-tarif-d-patrimonial")
+        or (
+            resolved_plan.get("daily_threshold_kwh") is not None
+            and resolved_plan.get("tier") in ("tier1", "tier2")
+            and pid_norm != "hq-tarif-d-tdt"
+        )
+    )
+    peak_rate = float(
+        resolved_plan.get("peak_rate")
+        if resolved_plan.get("peak_rate") is not None
+        else FLEX_D_PEAK_RATE
+    )
+
+    total_kwh = 0.0
+    peak_kwh = 0.0
+    peak_cost = 0.0
+    off_peak_kwh = 0.0
+    energy_cost = 0.0
+
+    for row in hourly_rows or []:
+        ts = row.get("ts")
+        if ts is None:
+            continue
+        kwh = max(0.0, float(row.get("output_wh") or 0.0) / 1000.0)
+        total_kwh += kwh
+        if is_flex_d:
+            if windows and is_in_peak_window(float(ts), windows):
+                peak_kwh += kwh
+                peak_cost += kwh * peak_rate
+            else:
+                off_peak_kwh += kwh
+        elif is_hq_tiered:
+            off_peak_kwh += kwh
+        else:
+            r = rate_at(resolved_plan, float(ts), tz_offset_seconds, peak_events=windows)
+            energy_cost += kwh * r
+
+    if is_hq_tiered:
+        ref_ts = (
+            float(hourly_rows[-1]["ts"])
+            if hourly_rows and hourly_rows[-1].get("ts") is not None
+            else now
+        )
+        ref_dt = datetime.fromtimestamp(ref_ts + tz_offset_seconds, tz=timezone.utc)
+        is_winter = ref_dt.month in (12, 1, 2, 3)
+        if is_flex_d:
+            t1_rate = FLEX_D_WINTER_TIER1_RATE if is_winter else TARIF_D_TIER1_RATE
+            t2_rate = FLEX_D_WINTER_TIER2_RATE if is_winter else TARIF_D_TIER2_RATE
+        else:
+            t1_rate = TARIF_D_TIER1_RATE
+            t2_rate = TARIF_D_TIER2_RATE
+        threshold = float(resolved_plan.get("daily_threshold_kwh") or HQ_DAILY_TIER_THRESHOLD_KWH)
+        t1_kwh = min(off_peak_kwh, threshold)
+        t2_kwh = max(0.0, off_peak_kwh - threshold)
+        energy_cost = peak_cost + (t1_kwh * t1_rate) + (t2_kwh * t2_rate)
+
+    is_peak_now = bool(is_flex_d and windows and is_in_peak_window(now, windows))
+    if is_peak_now:
+        current_rate = peak_rate
+        current_label = str(resolved_plan.get("peak_label") or "Événement de pointe Flex D")
+    elif resolved_plan.get("type") == "tou":
+        current_rate = rate_at(resolved_plan, now, tz_offset_seconds, peak_events=windows)
+        current_label = ""
+        for slot in resolved_plan.get("tou_rates") or []:
+            if slot_matches(slot, local_now, resolved_plan):
+                current_label = str(slot.get("label") or "")
+                break
+        if not current_label:
+            current_label = "Tarif horaire"
+    else:
+        current_rate = float(resolved_plan.get("rate_per_kwh") or 0.0)
+        current_label = str(resolved_plan.get("tier_label") or "Tarif fixe")
+
+    return {
+        "energy_cost_cad": round(energy_cost, 2),
+        "total_kwh": round(total_kwh, 2),
+        "peak_kwh": round(peak_kwh, 2),
+        "peak_cost_cad": round(peak_cost, 2),
+        "off_peak_kwh": round(off_peak_kwh, 2),
+        "current_rate_cad": round(current_rate, 5),
+        "current_rate_label": current_label,
+        "is_peak_now": is_peak_now,
+        "currency": resolved_plan.get("currency", "CAD"),
+    }
 
 
 __all__ = [
     "COST_PATH",
     "DEFAULT_PLAN",
+    "FLEX_D_PEAK_RATE",
+    "FLEX_D_WINTER_TIER1_RATE",
+    "FLEX_D_WINTER_TIER2_RATE",
+    "HQ_DAILY_TIER_THRESHOLD_KWH",
     "PRESETS",
+    "TARIF_D_TIER1_RATE",
+    "TARIF_D_TIER2_RATE",
     "compute_savings",
     "cost_breakdown",
     "cost_history_timeseries",
     "easter_sunday",
+    "estimate_daily_meter_cost",
+    "extract_peak_windows",
     "get_plan",
     "get_qc_holidays",
     "is_holiday",
+    "is_in_peak_window",
     "lifetime_savings",
     "list_presets",
     "rate_at",

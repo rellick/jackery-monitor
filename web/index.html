@@ -621,32 +621,46 @@
         </div>
       </div>
 
-      <!-- Défi Hilo Challenge Banner (shown when active or upcoming) -->
-      <div id="hilo-challenge-banner" class="hilo-challenge-banner" hidden>
-        <div class="hilo-challenge-header">
-          <div class="hilo-challenge-badge">
+      <!-- Défi Hilo / Flex D Peak Event Banner -->
+      <div id="hilo-challenge-banner" class="hilo-challenge-banner is-idle" hidden>
+        <div id="hilo-challenge-idle" class="hilo-challenge-idle-row" hidden>
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
             <span class="hilo-challenge-icon">⚡</span>
-            <span id="hilo-challenge-badge-title">DÉFI HILO</span>
+            <strong id="hilo-challenge-idle-title">Événements de pointe (Tarif Flex D)</strong>
+            <span class="hint" id="hilo-challenge-idle-text">Aucun événement de pointe prévu ou récent (48 h)</span>
           </div>
-          <span id="hilo-challenge-progress-tag" class="hilo-progress-tag">Programmé</span>
+          <span id="hilo-challenge-idle-rate" class="hilo-idle-rate-pill">—</span>
         </div>
-        <div class="hilo-challenge-body">
-          <div class="hilo-challenge-info">
-            <div class="hilo-challenge-time" id="hilo-challenge-times">—</div>
-            <div class="hilo-challenge-loc hint" id="hilo-challenge-loc-label">—</div>
+        <div id="hilo-challenge-event" hidden>
+          <div class="hilo-challenge-header">
+            <div class="hilo-challenge-badge">
+              <span class="hilo-challenge-icon">⚡</span>
+              <span id="hilo-challenge-badge-title">ÉVÉNEMENT DE POINTE</span>
+            </div>
+            <span id="hilo-challenge-progress-tag" class="hilo-progress-tag">Programmé</span>
           </div>
-          <div class="hilo-challenge-stats">
-            <div class="hilo-challenge-stat">
-              <span class="stat-label">Objectif de base</span>
-              <span class="stat-val" id="hilo-challenge-baseline">— kWh</span>
+          <div class="hilo-challenge-body">
+            <div class="hilo-challenge-info">
+              <div class="hilo-challenge-time" id="hilo-challenge-times">—</div>
+              <div class="hilo-challenge-loc hint" id="hilo-challenge-loc-label">—</div>
             </div>
-            <div class="hilo-challenge-stat">
-              <span class="stat-label">Conso. mesurée</span>
-              <span class="stat-val" id="hilo-challenge-current">— kWh</span>
-            </div>
-            <div class="hilo-challenge-stat highlight">
-              <span class="stat-label">Récompense</span>
-              <span class="stat-val" id="hilo-challenge-reward">— $</span>
+            <div class="hilo-challenge-stats">
+              <div class="hilo-challenge-stat" id="hilo-stat-1">
+                <span class="stat-label" id="hilo-stat-1-label">Tarif de pointe</span>
+                <span class="stat-val" id="hilo-stat-1-val">—</span>
+              </div>
+              <div class="hilo-challenge-stat" id="hilo-stat-2">
+                <span class="stat-label" id="hilo-stat-2-label">Conso. en pointe</span>
+                <span class="stat-val" id="hilo-stat-2-val">—</span>
+              </div>
+              <div class="hilo-challenge-stat highlight" id="hilo-stat-3">
+                <span class="stat-label" id="hilo-stat-3-label">Coût estimé</span>
+                <span class="stat-val" id="hilo-stat-3-val">—</span>
+              </div>
+              <div class="hilo-challenge-stat highlight" id="hilo-stat-4" hidden>
+                <span class="stat-label" id="hilo-stat-4-label">Réduction Hilo</span>
+                <span class="stat-val" id="hilo-stat-4-val">—</span>
+              </div>
             </div>
           </div>
         </div>
@@ -656,7 +670,7 @@
       <div class="grid hilo-kpis-grid">
         <div class="card kpi-card hilo-hero-kpi">
           <div class="kpi-header-row">
-            <span class="kpi-label">Puissance instantanée de la maison</span>
+            <span class="kpi-label" id="hilo-kpi-power-label">Puissance instantanée de la maison</span>
             <span class="badge badge-live" id="hilo-live-indicator">EN DIRECT</span>
           </div>
           <div class="kpi-value hero-val">
@@ -666,7 +680,7 @@
         </div>
         <div class="card kpi-card">
           <span class="kpi-label">Aujourd'hui (Compteur)</span>
-          <div class="kpi-value"><span id="hilo-kpi-today">—</span> <small>kWh</small></div>
+          <div class="kpi-value"><span id="hilo-kpi-today">—</span> <small id="hilo-kpi-today-unit">kWh</small></div>
           <span class="kpi-sub" id="hilo-kpi-today-sub">Énergie cumulée</span>
         </div>
         <div class="card kpi-card">
@@ -697,8 +711,8 @@
       <section class="card hilo-chart-card">
         <div class="card-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
           <div>
-            <h2 style="font-size:16px; margin:0;">Courbe de puissance — Compteur Hydro-Québec</h2>
-            <p class="hint" style="margin:2px 0 0; font-size:12px;">Profil de charge de toute la maison échantillonné chaque minute</p>
+            <h2 id="hilo-chart-title" style="font-size:16px; margin:0;">Courbe de puissance — Compteur Hydro-Québec</h2>
+            <p id="hilo-chart-sub" class="hint" style="margin:2px 0 0; font-size:12px;">Profil de charge de toute la maison échantillonné chaque minute</p>
           </div>
           <div class="hilo-chart-ranges" id="hilo-meter-ranges">
             <button type="button" class="btn btn-ghost btn-tiny hilo-range-btn" data-hours="6">6h</button>
@@ -3554,6 +3568,9 @@
             <div class="settings-control">
               <input id="cost-custom-holidays" type="text" placeholder="ex. 2026-01-15, 12-25" style="width:240px" />
             </div>
+          </div>
+          <div id="cost-flex-d-note" class="hint" style="margin:8px 0 12px; padding:10px 12px; border-radius:8px; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.22); font-size:12.5px;" hidden>
+            ⚡ <strong>Tarif Flex D dynamique</strong> : le tarif de pointe de <strong>46,463 ¢/kWh</strong> s'applique uniquement lors des événements de pointe hivernaux annoncés par Hydro-Québec / Hilo (1<sup>er</sup> déc. – 31 mars, max. 120 h/hiver), et non chaque jour de semaine.
           </div>
           <div class="settings-row" id="cost-tou-row" hidden>
             <label class="settings-label">

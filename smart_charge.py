@@ -348,6 +348,7 @@ def compute_plan(
     tz_offset_seconds: int = 0,
     now_ts: float | None = None,
     forecast_unavailable_reason: str | None = None,
+    peak_events: Any = None,
 ) -> Plan:
     """Pure function: given inputs, decide what to do. No side effects.
 
@@ -485,13 +486,14 @@ def compute_plan(
     # (sunrise - margin - 1h) — is mandatory: it anchors the schedule
     # against the deadline so a forecast wobble can't drop the last
     # hour of charging.
-    from cost import rate_at
+    from cost import extract_peak_windows, rate_at
+    peak_windows = extract_peak_windows(peak_events) if peak_events else None
     margin_end_ts = sunrise_ts - SUNRISE_MARGIN_S
     mandatory_hour = margin_end_ts - 3600 if margin_end_ts > now else None
     candidates: list[tuple[int, float]] = []
     cur = (now // 3600) * 3600
     while cur < margin_end_ts:
-        candidates.append((cur, rate_at(cost_plan, cur, tz_offset_seconds)))
+        candidates.append((cur, rate_at(cost_plan, cur, tz_offset_seconds, peak_events=peak_windows)))
         cur += 3600
 
     soc_now = float(current_soc_pct) if current_soc_pct is not None else 0.0
@@ -509,7 +511,7 @@ def compute_plan(
                     planned_hours=[])
 
     planned_hours = _pick_planned_hours(candidates, needed_hours, mandatory_hour)
-    cheapest_rate = (max(rate_at(cost_plan, h, tz_offset_seconds)
+    cheapest_rate = (max(rate_at(cost_plan, h, tz_offset_seconds, peak_events=peak_windows)
                          for h in planned_hours)
                      if planned_hours else None)
     window_start = planned_hours[0] if planned_hours else None
@@ -537,7 +539,7 @@ def compute_plan(
     #     no cheaper hour exists, just a deferral to reduce redrain.
     if soc_now >= target and not in_planned and not extension_active:
         if planned_hours:
-            current_rate = rate_at(cost_plan, now_hour, tz_offset_seconds)
+            current_rate = rate_at(cost_plan, now_hour, tz_offset_seconds, peak_events=peak_windows)
             from datetime import datetime, timedelta, timezone
             tz = timezone(timedelta(seconds=tz_offset_seconds or 0))
             hh_mm = datetime.fromtimestamp(planned_hours[0],

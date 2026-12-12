@@ -1439,8 +1439,40 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                 ).fetchall()
         return [dict(r) for r in rows]
 
+    def window_energy_wh(self, device_sn: str, start_ts: int, end_ts: int) -> tuple[float, int]:
+        """Return (total_output_wh, sample_count) for a device within [start_ts, end_ts)."""
+        if not device_sn or end_ts <= start_ts:
+            return (0.0, 0)
+        with self._conn() as c:
+            row = c.execute(
+                """SELECT COALESCE(SUM(output_wh), 0.0), COUNT(*)
+                   FROM samples
+                   WHERE device_sn = ? AND bucket >= ? AND bucket < ?""",
+                (device_sn, int(start_ts), int(end_ts)),
+            ).fetchone()
+        return (float(row[0] or 0.0), int(row[1] or 0))
+
+    def location_load_window_wh(self, location_id: str, start_ts: int, end_ts: int) -> tuple[float, int]:
+        """Return (total_output_wh, sample_count) for tracked load devices at a location within [start_ts, end_ts).
+
+        Excludes whole-home smart meters and battery-powered leak sensors/valves.
+        """
+        if not location_id or end_ts <= start_ts:
+            return (0.0, 0)
+        with self._conn() as c:
+            row = c.execute(
+                """SELECT COALESCE(SUM(s.output_wh), 0.0), COUNT(*)
+                   FROM samples s
+                   JOIN devices d ON s.device_sn = d.device_sn
+                   WHERE LOWER(d.location_id) = LOWER(?)
+                     AND LOWER(COALESCE(d.device_type, '')) NOT IN ('meter', 'smart_meter', 'leak_sensor', 'valve')
+                     AND s.bucket >= ? AND s.bucket < ?""",
+                (location_id, int(start_ts), int(end_ts)),
+            ).fetchone()
+        return (float(row[0] or 0.0), int(row[1] or 0))
+
     def location_load_history(self, location_id: str, hours: int = 24,
-                              bucket_s: int = 600, brand: str = "sinope") -> list[dict]:
+                              bucket_s: int = 600, brand: str | None = "sinope") -> list[dict]:
         """Aggregate power and energy history for all devices in a location.
 
         Returns time-bucketed entries with:
@@ -1455,10 +1487,14 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         now_ts = int(time.time())
         since = now_ts - hours * 3600
         bucket_s = max(60, int(bucket_s))
+        type_exclusion = (
+            "AND LOWER(COALESCE(d.device_type, '')) NOT IN ('meter', 'smart_meter', 'leak_sensor', 'valve')"
+            if brand is None else ""
+        )
         with self._conn() as c:
             if location_id and location_id.lower() != "all":
                 rows = c.execute(
-                    """SELECT (s.bucket / ?) * ? AS b,
+                    f"""SELECT (s.bucket / ?) * ? AS b,
                               SUM(s.output_wh) AS out_wh,
                               SUM(s.last_output_w) AS out_w,
                               AVG(CASE WHEN d.device_type = 'thermostat' AND s.battery_temp_c IS NOT NULL THEN s.battery_temp_c ELSE NULL END) AS avg_temp_c,
@@ -1471,6 +1507,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                        JOIN devices d ON s.device_sn = d.device_sn
                        WHERE LOWER(d.location_id) = LOWER(?)
                          AND (d.brand = ? OR ? IS NULL)
+                         {type_exclusion}
                          AND s.bucket >= ? AND s.bucket <= ?
                        GROUP BY b
                        ORDER BY b ASC""",
@@ -1478,7 +1515,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                 ).fetchall()
             else:
                 rows = c.execute(
-                    """SELECT (s.bucket / ?) * ? AS b,
+                    f"""SELECT (s.bucket / ?) * ? AS b,
                               SUM(s.output_wh) AS out_wh,
                               SUM(s.last_output_w) AS out_w,
                               AVG(CASE WHEN d.device_type = 'thermostat' AND s.battery_temp_c IS NOT NULL THEN s.battery_temp_c ELSE NULL END) AS avg_temp_c,
@@ -1490,6 +1527,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                        FROM samples s
                        JOIN devices d ON s.device_sn = d.device_sn
                        WHERE (d.brand = ? OR ? IS NULL)
+                         {type_exclusion}
                          AND s.bucket >= ? AND s.bucket <= ?
                        GROUP BY b
                        ORDER BY b ASC""",

@@ -4791,7 +4791,7 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   box-shadow: 0 1px 3px rgba(59, 130, 246, 0.3);
 }
 
-/* Défi Hilo Challenge Banner */
+/* Défi Hilo / Flex D Peak Event Banner */
 .hilo-challenge-banner {
   background: linear-gradient(135deg, rgba(234, 88, 12, 0.15) 0%, rgba(245, 158, 11, 0.08) 100%);
   border: 1px solid rgba(245, 158, 11, 0.4);
@@ -4801,6 +4801,63 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.hilo-challenge-banner.is-idle {
+  background: rgba(30, 41, 59, 0.45);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  padding: 10px 16px;
+  gap: 6px;
+}
+
+.hilo-challenge-idle-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--text, #f8fafc);
+}
+
+.hilo-idle-rate-pill {
+  font-size: 12px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.12);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+}
+
+.hilo-challenge-banner.phase-active {
+  background: linear-gradient(135deg, rgba(239, 68, 68, 0.18) 0%, rgba(245, 158, 11, 0.10) 100%);
+  border-color: rgba(239, 68, 68, 0.5);
+}
+.hilo-challenge-banner.phase-active .hilo-challenge-badge {
+  color: #f87171;
+}
+
+.hilo-challenge-banner.phase-preheat {
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.16) 0%, rgba(234, 88, 12, 0.08) 100%);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.hilo-challenge-banner.phase-scheduled {
+  background: linear-gradient(135deg, rgba(59, 130, 246, 0.14) 0%, rgba(245, 158, 11, 0.06) 100%);
+  border-color: rgba(59, 130, 246, 0.35);
+}
+.hilo-challenge-banner.phase-scheduled .hilo-challenge-badge {
+  color: #60a5fa;
+}
+
+.hilo-challenge-banner.phase-completed {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.10) 0%, rgba(30, 41, 59, 0.50) 100%);
+  border-color: rgba(16, 185, 129, 0.32);
+}
+.hilo-challenge-banner.phase-completed .hilo-challenge-badge {
+  color: #34d399;
 }
 
 .hilo-challenge-header {
@@ -4853,7 +4910,7 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
 .hilo-challenge-stats {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
   flex-wrap: wrap;
 }
 
@@ -4876,6 +4933,15 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   color: #4ade80;
 }
 
+.hilo-challenge-stat.cost-warn {
+  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.10);
+}
+
+.hilo-challenge-stat.cost-warn .stat-val {
+  color: #fbbf24;
+}
+
 .hilo-challenge-stat .stat-label {
   font-size: 11px;
   color: var(--text-dim, #94a3b8);
@@ -4892,20 +4958,25 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
 /* KPI Summary Cards */
 .hilo-kpis-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: minmax(280px, 1.8fr) repeat(3, minmax(170px, 1fr));
   gap: 16px;
   margin-bottom: 20px;
 }
 
 .hilo-hero-kpi {
-  grid-column: span 2;
   background: linear-gradient(135deg, rgba(59, 130, 246, 0.1) 0%, rgba(30, 41, 59, 0.5) 100%);
   border-color: rgba(59, 130, 246, 0.3);
 }
 
-@media (max-width: 768px) {
-  .hilo-hero-kpi {
-    grid-column: span 1;
+@media (max-width: 979px) {
+  .hilo-kpis-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 639px) {
+  .hilo-kpis-grid {
+    grid-template-columns: 1fr;
   }
 }
 

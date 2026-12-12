@@ -217,3 +217,95 @@ async def test_hilo_poll_location(monkeypatch, tmp_path):
 
         cached_ch = client.get_cached_challenges("maison")
         assert len(cached_ch) == 1
+
+
+@pytest.mark.asyncio
+async def test_hilo_get_challenges_filters_stale_seasons_and_tracks_peak_windows(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    session_file = tmp_path / "hilo-session.json"
+    monkeypatch.setattr("hilo_client.SESSION_PATH", session_file)
+
+    client = HiloClient()
+    client._sessions["maison"] = {
+        "access_token": "valid_token",
+        "refresh_token": "valid_refresh",
+        "expires_at": 9999999999,
+        "email": "user@example.com",
+    }
+
+    now_dt = datetime.now(timezone.utc)
+    # 1) Old event (> 9 months ago, e.g. 270 days ago)
+    old_start = (now_dt - timedelta(days=270)).replace(hour=10, minute=0, second=0, microsecond=0).isoformat()
+    # 2) Recent event ended ~4h ago (within 48h window) — build using yesterday AM local or start 8h ago
+    recent_start_dt = now_dt - timedelta(hours=10)
+    # 3) Future event tomorrow
+    future_start_dt = now_dt + timedelta(hours=24)
+
+    res_404 = MagicMock(status_code=404)
+    res_summary = MagicMock(status_code=200)
+    res_summary.json.return_value = [
+        {"season": "2025", "ratePlan": "Flex", "periodId": "p25"},
+        {"season": "2026", "ratePlan": "Flex", "periodId": "p26"},
+    ]
+    res_2026 = MagicMock(status_code=200)
+    res_2026.json.return_value = {"events": []}
+    res_2025 = MagicMock(status_code=200)
+    res_2025.json.return_value = {
+        "events": [
+            {"id": "old-mar-18", "period": "AM", "startDateUtc": old_start, "isParticipating": True},
+        ]
+    }
+
+    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
+        mock_get.side_effect = [res_404, res_summary, res_2026, res_2025]
+        evs = await client.get_challenges("maison", 59998, loc_hilo_id="urn:hilo:loc:1")
+        # Stale seasonal events > 48h old must NOT surface in active challenges list
+        assert evs == []
+        # Historical peak window IS retained for cost accounting
+        assert len(client.get_peak_event_windows("maison")) == 1
+
+    # Now test poll_location with a recent Flex event (<48h) + missing consumption/reward fields
+    res_404_b = MagicMock(status_code=404)
+    res_2026_recent = MagicMock(status_code=200)
+    res_2026_recent.json.return_value = {
+        "events": [
+            {
+                "id": "recent-1",
+                "period": "AM",
+                "startDateUtc": recent_start_dt.isoformat(),
+                "isParticipating": True,
+                "reductionPercent": 42,
+            },
+            {
+                "id": "future-1",
+                "period": "PM",
+                "startDateUtc": future_start_dt.isoformat(),
+                "isParticipating": True,
+            },
+            {
+                "id": "too-old-60h",
+                "period": "AM",
+                "startDateUtc": (now_dt - timedelta(days=4)).isoformat(),
+                "isParticipating": True,
+            },
+        ]
+    }
+    res_summary_b = MagicMock(status_code=200)
+    res_summary_b.json.return_value = [
+        {"season": "2026", "ratePlan": "Flex", "periodId": "p26"},
+    ]
+
+    with patch.object(client, "get_locations", new_callable=AsyncMock, return_value=[{"id": 59998, "locationHiloId": "urn:hilo:loc:1", "name": "Maison"}]), \
+         patch.object(client, "query_digital_twin", new_callable=AsyncMock, return_value=[]), \
+         patch("httpx.AsyncClient.get", new_callable=AsyncMock, side_effect=[res_404_b, res_summary_b, res_2026_recent]):
+        poll_res = await client.poll_location("maison", force=True)
+        # Only events within 48h or future are surfaced (too-old-60h excluded)
+        ids = {c["event_id"] for c in poll_res["challenges"]}
+        assert "too-old-60h" not in ids
+        assert "future-1" in ids
+        for c in poll_res["challenges"]:
+            assert c["rate_plan"] == "Flex"
+            assert c["reward"] is None
+            assert c["baseline_kwh"] is None
+            assert c["current_kwh"] is None
+

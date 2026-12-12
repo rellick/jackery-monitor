@@ -1267,6 +1267,34 @@ def _in_progress_savings_row() -> dict | None:
     }
 
 
+def _peak_events_for_location(location_id: str | None = None) -> list[tuple[float, float]]:
+    """Return cached Hilo Flex / peak reduction windows for a location (or all locations)."""
+    hilo_inst = getattr(state, "hilo", None)
+    if not hilo_inst:
+        return []
+    try:
+        return hilo_inst.get_peak_event_windows(location_id)
+    except Exception:
+        return []
+
+
+def _cost_plan_and_peaks(device_sn: str | None) -> tuple[dict[str, Any], list[tuple[float, float]]]:
+    """Resolve the effective cost plan and Hilo peak event windows for a device."""
+    loc_cfg = locations.location_for_jackery(device_sn) if device_sn else None
+    if not loc_cfg and device_sn and (
+        device_sn.startswith("sinope_")
+        or device_sn.startswith("daikin_")
+        or device_sn.startswith("hilo_")
+        or device_sn.startswith("thinq_")
+        or device_sn.startswith("midea_")
+    ):
+        dev_row = next((d for d in state.energy.list_devices() if d.get("device_sn") == device_sn), None)
+        loc_id = dev_row.get("location_id") if dev_row else None
+        loc_cfg = locations.get_location(loc_id) if loc_id else None
+    loc_id = loc_cfg.get("id") if loc_cfg else None
+    return locations.plan_for_location(loc_id), _peak_events_for_location(loc_id)
+
+
 def _decorate_totals_with_savings(totals: dict, device_sn: str) -> dict:
     """Add today_savings + lifetime_savings + cost_plan to a totals dict.
 
@@ -1274,12 +1302,7 @@ def _decorate_totals_with_savings(totals: dict, device_sn: str) -> dict:
     iterated through Python). Idempotent — safe to call from any caller
     that already produced the kWh totals."""
     try:
-        loc_cfg = locations.location_for_jackery(device_sn)
-        if not loc_cfg and (device_sn.startswith("sinope_") or device_sn.startswith("daikin_") or device_sn.startswith("hilo_") or device_sn.startswith("thinq_") or device_sn.startswith("midea_")):
-            dev_row = next((d for d in state.energy.list_devices() if d.get("device_sn") == device_sn), None)
-            loc_id = dev_row.get("location_id") if dev_row else None
-            loc_cfg = locations.get_location(loc_id) if loc_id else None
-        plan = locations.plan_for_location(loc_cfg.get("id") if loc_cfg else None)
+        plan, peak_events = _cost_plan_and_peaks(device_sn)
         loc = device_location.get() or {}
         tz_offset = int(loc.get("utc_offset_seconds") or 0)
         from energy_db import _start_of_day
@@ -1296,8 +1319,12 @@ def _decorate_totals_with_savings(totals: dict, device_sn: str) -> dict:
             today_hist.append(in_progress)
             life_hist.append(in_progress)
         capacity_wh = float(_total_capacity_wh(device_sn) if device_sn else 1264.0)
-        totals["today_savings"] = cost_module.today_savings(today_hist, plan, tz_offset, capacity_wh=capacity_wh)
-        totals["lifetime_savings"] = cost_module.lifetime_savings(life_hist, plan, tz_offset, capacity_wh=capacity_wh)
+        totals["today_savings"] = cost_module.today_savings(
+            today_hist, plan, tz_offset, capacity_wh=capacity_wh, peak_events=peak_events
+        )
+        totals["lifetime_savings"] = cost_module.lifetime_savings(
+            life_hist, plan, tz_offset, capacity_wh=capacity_wh, peak_events=peak_events
+        )
         totals["cost_plan"] = {"type": plan["type"],
                                "currency": plan.get("currency", "USD")}
     except Exception as e:
@@ -1579,7 +1606,7 @@ def serialize_status(view_device_id: str | None = None) -> dict[str, Any]:
         "daikin_devices": _enrich_daikin_fan_runtime(state.daikin.get_cached_devices()),
         "hilo_meters": _enrich_hilo_meters(state.hilo.get_cached_meters()),
         "hilo_devices": state.hilo.get_cached_devices(),
-        "hilo_challenges": state.hilo.get_cached_challenges(),
+        "hilo_challenges": _enrich_hilo_challenges(state.hilo.get_cached_challenges()),
         "thinq_devices": state.thinq.get_cached_devices(),
         "midea_devices": state.midea.get_cached_devices(),
         "tesla_devices": state.tesla.get_cached_devices(),
@@ -1592,19 +1619,180 @@ def serialize_status(view_device_id: str | None = None) -> dict[str, Any]:
     }
 
 
+def _enrich_hilo_challenges(challenges: list[dict]) -> list[dict]:
+    """Attach tariff metadata, live phase, and SQLite peak-window kWh/cost to Hilo challenges."""
+    if not challenges:
+        return []
+    now = time.time()
+    energy_inst = getattr(state, "energy", None)
+    hilo_inst = getattr(state, "hilo", None)
+    out: list[dict] = []
+
+    for ch in challenges:
+        if not isinstance(ch, dict):
+            continue
+        item = dict(ch)
+        loc_id = str(item.get("location_id") or "maison").strip().lower()
+        loc_cfg = locations.get_location(loc_id) or {}
+        plan_id = str(loc_cfg.get("plan_id") or "")
+        plan = locations.plan_for_location(loc_id)
+        rate_plan = str(item.get("rate_plan") or "").strip().lower()
+
+        is_flex_d = bool(
+            rate_plan == "flex"
+            or plan_id.lower().startswith("hq-tarif-flex-d")
+            or plan.get("dynamic_peak")
+        )
+        peak_rate_cad = (
+            float(plan["peak_rate"])
+            if plan.get("peak_rate") is not None
+            else (cost_module.FLEX_D_PEAK_RATE if is_flex_d else None)
+        )
+
+        raw_prog = str(item.get("progress") or "").strip().lower()
+        p_s = hilo_client._parse_iso_ts(item.get("preheat_start_ts") or item.get("preheat_start"))
+        r_s = hilo_client._parse_iso_ts(item.get("reduction_start_ts") or item.get("reduction_start"))
+        r_e = hilo_client._parse_iso_ts(item.get("reduction_end_ts") or item.get("reduction_end"))
+        if r_s is not None and r_e is None:
+            r_e = r_s + 4 * 3600
+        rc_e = hilo_client._parse_iso_ts(item.get("recovery_end_ts") or item.get("recovery_end"))
+        if r_e is not None and rc_e is None:
+            rc_e = r_e + 3600
+
+        if raw_prog in ("cancelled", "canceled"):
+            phase = "cancelled"
+        elif r_s is not None and r_e is not None:
+            if p_s is not None and now < p_s:
+                phase = "scheduled"
+            elif p_s is not None and p_s <= now < r_s:
+                phase = "preheat"
+            elif now < r_s:
+                phase = "scheduled"
+            elif now < r_e:
+                phase = "in_progress"
+            elif rc_e is not None and now < rc_e:
+                phase = "recovery"
+            else:
+                phase = "completed"
+        else:
+            phase = raw_prog or "unknown"
+
+        measured_kwh: float | None = None
+        measured_source: str | None = None
+        if r_s is not None and r_e is not None and now >= r_s and energy_inst is not None:
+            win_start = int(r_s)
+            win_end = int(min(now, r_e))
+            if win_end > win_start:
+                meter_wh = 0.0
+                if hilo_inst is not None:
+                    loc_meters = sorted(
+                        hilo_inst.get_cached_meters(loc_id),
+                        key=lambda m: float(m.get("power_w") or 0.0),
+                        reverse=True,
+                    )
+                    for m in loc_meters:
+                        sn = m.get("device_sn")
+                        if not sn:
+                            continue
+                        try:
+                            wh, cnt = energy_inst.window_energy_wh(sn, win_start, win_end)
+                            if cnt > 0 and wh > 0:
+                                meter_wh = wh
+                                measured_source = "meter"
+                                break
+                        except Exception:
+                            pass
+                if meter_wh > 0:
+                    measured_kwh = round(meter_wh / 1000.0, 2)
+                else:
+                    try:
+                        est_wh, est_cnt = energy_inst.location_load_window_wh(loc_id, win_start, win_end)
+                        if est_cnt > 0 and est_wh > 0:
+                            measured_kwh = round(est_wh / 1000.0, 2)
+                            measured_source = "estimated"
+                    except Exception:
+                        pass
+
+        estimated_peak_cost_cad: float | None = None
+        if measured_kwh is not None and peak_rate_cad is not None:
+            estimated_peak_cost_cad = round(measured_kwh * peak_rate_cad, 2)
+        elif (
+            item.get("current_kwh") is not None
+            and peak_rate_cad is not None
+            and phase in ("in_progress", "recovery", "completed")
+        ):
+            estimated_peak_cost_cad = round(float(item["current_kwh"]) * peak_rate_cad, 2)
+
+        item["plan_id"] = plan_id
+        item["is_flex_d"] = is_flex_d
+        item["peak_rate_cad"] = peak_rate_cad
+        item["phase"] = phase
+        item["measured_kwh"] = measured_kwh
+        item["measured_source"] = measured_source
+        item["estimated_peak_cost_cad"] = estimated_peak_cost_cad
+        out.append(item)
+
+    return out
+
+
 def _enrich_hilo_meters(meters: list[dict]) -> list[dict]:
-    if not meters or not getattr(state, "energy", None):
+    if not meters:
         return meters
-    for m in meters:
+    energy_inst = getattr(state, "energy", None)
+    now = int(time.time())
+    tz_offset = int(device_location.get_tz_offset() or 0)
+    today_since = energy_db._start_of_day(now)
+    out: list[dict] = []
+    for raw_m in meters:
+        m = dict(raw_m)
+        loc_id = str(m.get("location_id") or "maison").strip().lower()
+        loc_cfg = locations.get_location(loc_id) or {}
+        plan_id = str(loc_cfg.get("plan_id") or "")
+        plan = locations.plan_for_location(loc_id)
+        peak_events = _peak_events_for_location(loc_id)
+        is_flex_d = bool(plan_id.lower().startswith("hq-tarif-flex-d") or plan.get("dynamic_peak"))
+        peak_rate_cad = (
+            float(plan["peak_rate"])
+            if plan.get("peak_rate") is not None
+            else (cost_module.FLEX_D_PEAK_RATE if is_flex_d else None)
+        )
+
+        today_hist: list[dict] = []
         sn = m.get("device_sn")
-        if sn:
+        if sn and energy_inst is not None:
             try:
-                t = state.energy.totals(sn)
+                t = energy_inst.totals(sn)
                 today_wh = t.get("today", {}).get("output_wh", 0.0)
                 m["today_kwh"] = round(today_wh / 1000.0, 2)
+                today_hist = [
+                    r for r in energy_inst.history(sn, hours=24, bucket_s=3600)
+                    if (r.get("ts") or 0) >= today_since
+                ]
             except Exception:
                 pass
-    return meters
+
+        cost_info = cost_module.estimate_daily_meter_cost(
+            today_hist,
+            plan_id=plan_id or None,
+            plan=plan,
+            tz_offset_seconds=tz_offset,
+            peak_events=peak_events,
+            now_ts=now,
+        )
+        m["plan_id"] = plan_id
+        m["is_flex_d"] = is_flex_d
+        m["peak_rate_cad"] = peak_rate_cad
+        m["current_rate_cad"] = cost_info["current_rate_cad"]
+        m["current_rate_label"] = cost_info["current_rate_label"]
+        m["is_peak_now"] = cost_info["is_peak_now"]
+        if (m.get("today_kwh") or 0) > 0 or (m.get("power_w") or 0) > 0:
+            m["today_cost_cad"] = cost_info["energy_cost_cad"]
+            m["today_peak_kwh"] = cost_info["peak_kwh"]
+            m["today_peak_cost_cad"] = cost_info["peak_cost_cad"]
+        else:
+            m["today_cost_cad"] = None
+        out.append(m)
+    return out
 
 
 def _enrich_kasa_for_ui(d: dict) -> dict:
@@ -2377,14 +2565,16 @@ async def _smart_charge_evaluate(record: bool = True,
 
     # Inputs: forecast (uses the same cached weather as the Forecast tab),
     # current SOC, capacity (override-aware), TOU plan, tz offset.
+    sc_plan, sc_peaks = _cost_plan_and_peaks(device_sn)
     loc = device_location.get() or {}
     if not loc.get("latitude"):
         # No location → no forecast → no decision possible. Surface this in
         # the history so the user knows.
         return smart_charge.compute_plan(
             config=cfg, current_soc_pct=None,
-            forecast={"forecast": []}, cost_plan=cost_module.get_plan(),
+            forecast={"forecast": []}, cost_plan=sc_plan,
             capacity_wh=_total_capacity_wh(device_sn, model_code),
+            peak_events=sc_peaks,
         )
     lat, lon = loc["latitude"], loc["longitude"]
     weather = await weather_client.fetch_irradiance(lat, lon)
@@ -2433,13 +2623,14 @@ async def _smart_charge_evaluate(record: bool = True,
         readiness = fcast.get("readiness", {})
         return smart_charge.compute_plan(
             config=cfg, current_soc_pct=starting_soc,
-            forecast={"forecast": []}, cost_plan=cost_module.get_plan(),
+            forecast={"forecast": []}, cost_plan=sc_plan,
             capacity_wh=capacity,
             tz_offset_seconds=int(loc.get("utc_offset_seconds") or 0),
             forecast_unavailable_reason=(
                 f"calibrating: {readiness.get('have_hours', 0)}h of "
                 f"{readiness.get('needed_hours', 24)}h captured"
             ),
+            peak_events=sc_peaks,
         )
     # Persist the forecast so we have a continuous trace for predicted-vs-
     # actual analytics, regardless of whether the Forecast tab is open.
@@ -2452,9 +2643,10 @@ async def _smart_charge_evaluate(record: bool = True,
     plan = smart_charge.compute_plan(
         config=cfg, current_soc_pct=starting_soc,
         forecast=fcast, baseline_forecast=baseline_fcast,
-        cost_plan=cost_module.get_plan(),
+        cost_plan=sc_plan,
         capacity_wh=capacity,
         tz_offset_seconds=int(loc.get("utc_offset_seconds") or 0),
+        peak_events=sc_peaks,
     )
 
     # Always update the daily sunset/sunrise summary regardless of mode —
@@ -5040,7 +5232,7 @@ def api_cost_summary(device_sn: str | None = None, mode: str = "battery"):
     if mode not in ("battery", "total"):
         mode = "battery"
 
-    plan = cost_module.get_plan()
+    plan, peak_events = _cost_plan_and_peaks(device_sn)
     tz_offset = int(device_location.get_tz_offset() or 0)
     capacity_wh = float(_total_capacity_wh(device_sn) if device_sn else 1264.0)
     now = time.time()
@@ -5056,10 +5248,10 @@ def api_cost_summary(device_sn: str | None = None, mode: str = "battery"):
         "device_sn": device_sn,
         "mode": mode,
         "currency": plan.get("currency", "USD"),
-        "today": cost_module.compute_savings(today_hist, plan, tz_offset, mode=mode, capacity_wh=capacity_wh),
-        "last_7d": cost_module.compute_savings(hist_7d, plan, tz_offset, mode=mode, capacity_wh=capacity_wh),
-        "last_30d": cost_module.compute_savings(hist_30d, plan, tz_offset, mode=mode, capacity_wh=capacity_wh),
-        "lifetime": cost_module.compute_savings(life_hist, plan, tz_offset, mode=mode, capacity_wh=capacity_wh),
+        "today": cost_module.compute_savings(today_hist, plan, tz_offset, mode=mode, capacity_wh=capacity_wh, peak_events=peak_events),
+        "last_7d": cost_module.compute_savings(hist_7d, plan, tz_offset, mode=mode, capacity_wh=capacity_wh, peak_events=peak_events),
+        "last_30d": cost_module.compute_savings(hist_30d, plan, tz_offset, mode=mode, capacity_wh=capacity_wh, peak_events=peak_events),
+        "lifetime": cost_module.compute_savings(life_hist, plan, tz_offset, mode=mode, capacity_wh=capacity_wh, peak_events=peak_events),
     }
 
 
@@ -5073,11 +5265,11 @@ def api_cost_distribution(device_sn: str | None = None, days: int = 30, mode: st
     if mode not in ("battery", "total"):
         mode = "battery"
     days = max(1, min(days, 365))
-    plan = cost_module.get_plan()
+    plan, peak_events = _cost_plan_and_peaks(device_sn)
     tz_offset = int(device_location.get_tz_offset() or 0)
     capacity_wh = float(_total_capacity_wh(device_sn) if device_sn else 1264.0)
     hist = state.energy.history(device_sn, hours=days * 24, bucket_s=3600)
-    dist = cost_module.tou_distribution(hist, plan, tz_offset, mode=mode, capacity_wh=capacity_wh)
+    dist = cost_module.tou_distribution(hist, plan, tz_offset, mode=mode, capacity_wh=capacity_wh, peak_events=peak_events)
     return {
         "device_sn": device_sn,
         "days": days,
@@ -5098,11 +5290,11 @@ def api_cost_history(device_sn: str | None = None, hours: int = 24, mode: str = 
         mode = "battery"
     hours = max(1, min(hours, 24 * 365))
     bucket_s = max(60, (hours * 3600) // 120)
-    plan = cost_module.get_plan()
+    plan, peak_events = _cost_plan_and_peaks(device_sn)
     tz_offset = int(device_location.get_tz_offset() or 0)
     capacity_wh = float(_total_capacity_wh(device_sn) if device_sn else 1264.0)
     hist = state.energy.history(device_sn, hours=hours, bucket_s=bucket_s)
-    ts_data = cost_module.cost_history_timeseries(hist, plan, tz_offset, mode=mode, capacity_wh=capacity_wh)
+    ts_data = cost_module.cost_history_timeseries(hist, plan, tz_offset, mode=mode, capacity_wh=capacity_wh, peak_events=peak_events)
     return {
         "device_sn": device_sn,
         "hours": hours,
@@ -5125,11 +5317,11 @@ def api_cost_breakdown(device_sn: str | None = None, group_by: str = "day", days
     if group_by not in ("day", "week", "month", "year"):
         group_by = "day"
     days = max(1, min(days, 365 * 5))
-    plan = cost_module.get_plan()
+    plan, peak_events = _cost_plan_and_peaks(device_sn)
     tz_offset = int(device_location.get_tz_offset() or 0)
     capacity_wh = float(_total_capacity_wh(device_sn) if device_sn else 1264.0)
     hist = state.energy.history(device_sn, hours=days * 24, bucket_s=3600)
-    rows = cost_module.cost_breakdown(hist, plan, tz_offset, group_by=group_by, mode=mode, capacity_wh=capacity_wh)
+    rows = cost_module.cost_breakdown(hist, plan, tz_offset, group_by=group_by, mode=mode, capacity_wh=capacity_wh, peak_events=peak_events)
     return {
         "device_sn": device_sn,
         "group_by": group_by,
@@ -7754,10 +7946,17 @@ async def api_hilo_creds_delete(location_id: str | None = None):
         state.hilo._cached_meters.pop(norm_id, None)
         state.hilo._cached_devices.pop(norm_id, None)
         state.hilo._cached_challenges.pop(norm_id, None)
+        state.hilo._peak_event_windows.pop(norm_id, None)
+        state.hilo._rate_plan_by_loc.pop(norm_id, None)
+        for k in [key for key in state.hilo._historical_season_events if key[0] == norm_id]:
+            state.hilo._historical_season_events.pop(k, None)
     else:
         state.hilo._cached_meters.clear()
         state.hilo._cached_devices.clear()
         state.hilo._cached_challenges.clear()
+        state.hilo._peak_event_windows.clear()
+        state.hilo._rate_plan_by_loc.clear()
+        state.hilo._historical_season_events.clear()
     return {"ok": True}
 
 
@@ -7766,7 +7965,7 @@ def api_hilo_devices(location_id: str | None = None):
     return {
         "meters": _enrich_hilo_meters(state.hilo.get_cached_meters(location_id)),
         "devices": state.hilo.get_cached_devices(location_id),
-        "challenges": state.hilo.get_cached_challenges(location_id),
+        "challenges": _enrich_hilo_challenges(state.hilo.get_cached_challenges(location_id)),
     }
 
 
@@ -7843,7 +8042,7 @@ async def api_hilo_poll(location_id: str | None = None):
     return {
         "meters": _enrich_hilo_meters(meters),
         "devices": devices,
-        "challenges": challenges,
+        "challenges": _enrich_hilo_challenges(challenges),
     }
 
 
@@ -7861,6 +8060,28 @@ def api_hilo_meter_history(device_sn: str, hours: int = 24):
                 "ts": r["ts"],
                 "power_w": r.get("output_w", 0),
                 "energy_wh": r.get("output_wh", 0),
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.get("/api/hilo/history/estimated")
+def api_hilo_estimated_history(location_id: str = "chalet", hours: int = 24):
+    hours = max(1, min(hours, 24 * 30))
+    bucket_s = max(60, (hours * 3600) // 120)
+    rows = state.energy.location_load_history(
+        location_id=location_id, hours=hours, bucket_s=bucket_s, brand=None
+    )
+    return {
+        "location_id": location_id,
+        "hours": hours,
+        "bucket_s": bucket_s,
+        "history": [
+            {
+                "ts": r["ts"],
+                "power_w": r.get("total_w", 0),
+                "energy_wh": r.get("total_wh", 0),
             }
             for r in rows
         ],
