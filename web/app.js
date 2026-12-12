@@ -25,6 +25,22 @@ function escapeHtml(s) {
 }
 
 // Persistent local cache helper for instantaneous 0ms page refreshes
+// Writes are debounced in idle frames so 10s WebSocket updates never block the main thread.
+const _pendingCacheWrites = new Map();
+let _cacheFlushScheduled = false;
+function _flushPendingCacheWrites() {
+  _cacheFlushScheduled = false;
+  if (!_pendingCacheWrites.size) return;
+  for (const [k, v] of _pendingCacheWrites.entries()) {
+    try {
+      localStorage.setItem('vigie_cache_' + k, JSON.stringify(v));
+    } catch (_) {}
+  }
+  _pendingCacheWrites.clear();
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', _flushPendingCacheWrites);
+}
 function loadStoredCache(key, fallback) {
   try {
     const raw = localStorage.getItem('vigie_cache_' + key);
@@ -34,11 +50,73 @@ function loadStoredCache(key, fallback) {
   }
 }
 function saveStoredCache(key, val) {
-  try {
-    if (val != null) {
-      localStorage.setItem('vigie_cache_' + key, JSON.stringify(val));
+  if (val == null) return;
+  _pendingCacheWrites.set(key, val);
+  if (_cacheFlushScheduled) return;
+  _cacheFlushScheduled = true;
+  if (typeof requestIdleCallback === 'function') {
+    requestIdleCallback(_flushPendingCacheWrites, { timeout: 600 });
+  } else {
+    setTimeout(_flushPendingCacheWrites, 400);
+  }
+}
+
+// Hoisted date/time formatters (avoid instantiating Intl objects in tight canvas loops)
+const _fmtTimeHM = new Intl.DateTimeFormat('fr-CA', { hour: '2-digit', minute: '2-digit' });
+const _fmtTimeHMS = new Intl.DateTimeFormat('fr-CA', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const _fmtDateNumericMD = new Intl.DateTimeFormat('fr-CA', { month: 'numeric', day: 'numeric' });
+const _fmtDateShortMD = new Intl.DateTimeFormat('fr-CA', { month: 'short', day: 'numeric' });
+const _fmtDateWeekdayShortMD = new Intl.DateTimeFormat('fr-CA', { weekday: 'short', month: 'short', day: 'numeric' });
+
+function _downsamplePoints(arr, maxPts = 600) {
+  if (!Array.isArray(arr) || arr.length <= maxPts) return arr;
+  const out = new Array(maxPts);
+  const step = (arr.length - 1) / (maxPts - 1);
+  for (let i = 0; i < maxPts - 1; i++) {
+    out[i] = arr[Math.round(i * step)];
+  }
+  out[maxPts - 1] = arr[arr.length - 1];
+  return out;
+}
+
+// Global pointer interaction tracking + optimistic pending locks against WS wipes
+let _activePointerTarget = null;
+let _lastPointerInteractionTs = 0;
+let _statusGen = 0;
+const _wholeHomeBreakdownMemo = { gen: -1, byLoc: {} };
+const _daikinPendingState = {};
+const _mideaPendingState = {};
+const _sinopeCtrlPendingState = {};
+const _kasaPendingState = {};
+const _wemoPendingState = {};
+const _myqPendingState = {};
+const _occPendingState = {};
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('pointerdown', (e) => {
+    _activePointerTarget = e.target;
+    _lastPointerInteractionTs = Date.now();
+    if (e.target && e.target.closest && e.target.closest('.sinope-step-btn, .btn-sinope-sched-action, .sinope-ctrl-toggle-btn')) {
+      _lastSinopeInteractionTs = Date.now();
     }
-  } catch (_) {}
+  }, true);
+  const _clearPointer = () => {
+    _activePointerTarget = null;
+    _lastPointerInteractionTs = Date.now();
+  };
+  document.addEventListener('pointerup', _clearPointer, true);
+  document.addEventListener('pointercancel', _clearPointer, true);
+}
+
+function _isContainerPointerBusy(container) {
+  if (!container) return false;
+  if (_activePointerTarget && container.contains(_activePointerTarget)) return true;
+  if ((Date.now() - _lastPointerInteractionTs) < 220 && container.contains(document.activeElement)) return true;
+  return false;
+}
+
+function _bumpStatusGen() {
+  _statusGen++;
 }
 
 // ---------- state ----------
@@ -841,6 +919,26 @@ function _syncPrimaryAndSubnavUI(name) {
   _syncJackeryTopbarVisibility(name);
 }
 
+let _switchTabRaf = 0;
+let _dirtyLiveDom = false;
+let _dirtyDeviceDom = false;
+let _dirtyEnergyDom = false;
+const _livePlugToggleRefreshers = [];
+const _settingsSubtabLoadedTs = {};
+const _autoSubtabLoadedTs = {};
+
+function _syncSvgFlowAnimations(tabName) {
+  const svg = document.querySelector('.power-flow-svg');
+  if (!svg) return;
+  try {
+    if (tabName === 'live') {
+      if (typeof svg.unpauseAnimations === 'function') svg.unpauseAnimations();
+    } else {
+      if (typeof svg.pauseAnimations === 'function') svg.pauseAnimations();
+    }
+  } catch (_) {}
+}
+
 function switchTab(name, opts = {}) {
   if (!VALID_TABS.has(name)) return;
   if (name === 'wemo') {
@@ -850,6 +948,7 @@ function switchTab(name, opts = {}) {
   if (name === 'logs') {
     activeTab = 'settings';
     _syncPrimaryAndSubnavUI('settings');
+    _syncSvgFlowAnimations('settings');
     if (!opts.fromHash && location.hash !== '#logs') {
       try { history.pushState(null, '', '#logs'); } catch (_) {}
     }
@@ -860,6 +959,7 @@ function switchTab(name, opts = {}) {
   }
   activeTab = name;
   _syncPrimaryAndSubnavUI(name);
+  _syncSvgFlowAnimations(name);
   if (!opts.fromHash) {
     const desired = name === 'home' ? '' : '#' + name;
     if (location.hash !== desired) {
@@ -874,45 +974,57 @@ function switchTab(name, opts = {}) {
   }
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('on', t.dataset.tab === name));
   document.querySelectorAll('.tab-panel').forEach(p => p.toggleAttribute('hidden', p.id !== `tab-${name}`));
-  if (name === 'home')        { if (typeof renderHomeOverviewTab === 'function') renderHomeOverviewTab(true); }
-  if (name === 'climate-all') { if (typeof renderUnifiedClimateTab === 'function') renderUnifiedClimateTab(true); }
-  if (name === 'protection')  { if (typeof renderProtectionTab === 'function') renderProtectionTab(true); }
-  if (name === 'live')     { drawLiveChart(lastStatus); drawLiveTempChart(lastStatus); }
-  if (name === 'sinope')   { renderSinopeTab(); }
-  if (name === 'daikin')   { renderDaikinTab(true); }
-  if (name === 'airthings') { if (typeof renderAirthingsTab === 'function') renderAirthingsTab(true); }
-  if (name === 'hilo')     { renderHiloTab(false); }
-  if (name === 'thinq')    { renderThinqTab(false); }
-  if (name === 'midea')    { renderMideaTab(false); }
-  if (name === 'tesla')    { renderTeslaTab(false); }
-  if (name === 'kasa')     { renderKasaTab(false); }
-  if (name === 'energy')   { fetchEnergyHistory(); fetchEnergyAllDevices(); fetchEnergyDaily(); }
-  if (name === 'cost')     { loadCostTab(); }
-  if (name === 'forecast') { fetchForecast(); }
-  if (name === 'settings') {
-    loadSettings(); loadCostPlan(); initKeepAwakeToggle();
-    loadAnthropicKeyStatus(); loadAnthropicModelPickers(); loadAIProvider();
-    loadOpenAIKeyStatus(); loadOpenAIModelPickers(); loadBackupAll();
-    checkAuth();
-    restoreSettingsSubtab();
+
+  if (_switchTabRaf) {
+    cancelAnimationFrame(_switchTabRaf);
+    _switchTabRaf = 0;
   }
-  if (name === 'automation') {
-    restoreAutomationSubtab();
-    loadAutomation(); loadSavedWemo(); loadSmartCharge(); loadSolarCharge(); loadAlgorithmAdvisor(); resumeAdvisorPollIfRunning();
-    if (typeof renderUnifiedSchedulesTab === 'function') renderUnifiedSchedulesTab();
-    setAutomationDot(false);
-  }
-  if (name === 'device')   { loadDeviceCapacity(); loadDeviceParams(); loadInverterWatchdogConfig(); loadHardwareSettings(); }
+  const runTabRender = () => {
+    _switchTabRaf = 0;
+    if (activeTab !== name) return;
+    if (name === 'home')        { if (typeof renderHomeOverviewTab === 'function') renderHomeOverviewTab(false); }
+    if (name === 'climate-all') { if (typeof renderUnifiedClimateTab === 'function') renderUnifiedClimateTab(false); }
+    if (name === 'protection')  { if (typeof renderProtectionTab === 'function') renderProtectionTab(false); }
+    if (name === 'live') {
+      if (_dirtyLiveDom && lastStatus) applyStatus(lastStatus, { forceDomSync: true });
+      else { drawLiveChart(lastStatus); drawLiveTempChart(lastStatus); }
+      _livePlugToggleRefreshers.forEach(fn => fn());
+    }
+    if (name === 'sinope')    { renderSinopeTab(false); }
+    if (name === 'daikin')    { renderDaikinTab(false); }
+    if (name === 'airthings') { if (typeof renderAirthingsTab === 'function') renderAirthingsTab(false); }
+    if (name === 'hilo')      { renderHiloTab(false); }
+    if (name === 'thinq')     { renderThinqTab(false); }
+    if (name === 'midea')     { renderMideaTab(false); }
+    if (name === 'tesla')     { renderTeslaTab(false); }
+    if (name === 'kasa')      { renderKasaTab(false); }
+    if (name === 'energy') {
+      if (_dirtyEnergyDom && lastStatus) applyStatus(lastStatus, { forceDomSync: true });
+      fetchEnergyHistory(); fetchEnergyAllDevices(); fetchEnergyDaily();
+    }
+    if (name === 'cost')     { loadCostTab(); }
+    if (name === 'forecast') { fetchForecast(); }
+    if (name === 'settings') {
+      loadSettings(); initKeepAwakeToggle(); checkAuth();
+      restoreSettingsSubtab();
+    }
+    if (name === 'automation') {
+      restoreAutomationSubtab();
+      loadAutomation();
+      setAutomationDot(false);
+    }
+    if (name === 'device') {
+      if (_dirtyDeviceDom && lastStatus) applyStatus(lastStatus, { forceDomSync: true });
+      loadDeviceCapacity(); loadDeviceParams(); loadInverterWatchdogConfig(); loadHardwareSettings();
+    }
+  };
+  _switchTabRaf = requestAnimationFrame(runTabRender);
 }
 
 function _initialTab() {
   const hashTab = location.hash.slice(1);
   return (hashTab && VALID_TABS.has(hashTab)) ? hashTab : 'home';
 }
-queueMicrotask(() => {
-  const tab = _initialTab();
-  switchTab(tab, { fromHash: true });
-});
 
 window.addEventListener('hashchange', () => {
   const target = location.hash.slice(1) || 'home';
@@ -935,10 +1047,14 @@ function selectSettingsSubtab(name) {
     group.toggleAttribute('hidden', group.dataset.settingsGroup !== name);
   });
   try { localStorage.setItem(SETTINGS_SUBTAB_KEY, name); } catch (_) {}
-  if (name === 'integrations') {
+  const stale = (key, ttlMs = 30000) => (Date.now() - (_settingsSubtabLoadedTs[key] || 0)) > ttlMs;
+  if (name === 'general') {
+    checkAuth();
+  } else if (name === 'integrations' && stale('integrations')) {
+    _settingsSubtabLoadedTs.integrations = Date.now();
     checkAuth();
     if (typeof loadKasaCreds === 'function') loadKasaCreds();
-    if (typeof loadSavedKasa === 'function') loadSavedKasa();
+    if (typeof loadSavedKasa === 'function') loadSavedKasa(false);
     if (typeof loadSavedWemo === 'function') loadSavedWemo();
     if (typeof loadMyqSettings === 'function') loadMyqSettings();
     if (typeof loadSavedMyq === 'function') loadSavedMyq();
@@ -949,6 +1065,22 @@ function selectSettingsSubtab(name) {
     if (typeof loadMideaCreds === 'function') loadMideaCreds();
     if (typeof loadTeslaCreds === 'function') loadTeslaCreds();
     if (typeof loadAirthingsCreds === 'function') loadAirthingsCreds();
+  } else if (name === 'intelligence' && stale('intelligence')) {
+    _settingsSubtabLoadedTs.intelligence = Date.now();
+    if (typeof loadAnthropicKeyStatus === 'function') loadAnthropicKeyStatus();
+    if (typeof loadAnthropicModelPickers === 'function') loadAnthropicModelPickers();
+    if (typeof loadAIProvider === 'function') loadAIProvider();
+    if (typeof loadOpenAIKeyStatus === 'function') loadOpenAIKeyStatus();
+    if (typeof loadOpenAIModelPickers === 'function') loadOpenAIModelPickers();
+  } else if (name === 'rates' && stale('rates')) {
+    _settingsSubtabLoadedTs.rates = Date.now();
+    if (typeof loadCostPlan === 'function') loadCostPlan();
+  } else if (name === 'backup' && stale('backup')) {
+    _settingsSubtabLoadedTs.backup = Date.now();
+    if (typeof loadBackupAll === 'function') loadBackupAll();
+  } else if (name === 'notifications' && stale('notifications')) {
+    _settingsSubtabLoadedTs.notifications = Date.now();
+    if (typeof loadNotificationsSettings === 'function') loadNotificationsSettings();
   } else if (name === 'logs') {
     if (typeof loadLogs === 'function') loadLogs();
   }
@@ -958,13 +1090,7 @@ function restoreSettingsSubtab() {
   let saved = null;
   try { saved = localStorage.getItem(SETTINGS_SUBTAB_KEY); } catch (_) {}
   selectSettingsSubtab(saved || 'general');
-  // Refresh status chips that don't auto-update via existing loaders —
-  // most chips (#ak-status, #backup-creds-status, #backup-last-line,
-  // #cost-status) get populated by their own loaders that already run
-  // when Settings opens. Display is the odd one out — it's pure
-  // localStorage.
   _refreshSettingsDisplayChip();
-  if (typeof loadNotificationsSettings === 'function') loadNotificationsSettings();
 }
 
 document.querySelectorAll('.settings-subtab').forEach((btn) => {
@@ -1038,8 +1164,18 @@ function selectAutomationSubtab(name) {
     el.toggleAttribute('hidden', el.dataset.automationGroup !== name);
   });
   try { localStorage.setItem(AUTOMATION_SUBTAB_KEY, name); } catch (_) {}
+  const autoStale = (key, ttlMs = 30000) => (Date.now() - (_autoSubtabLoadedTs[key] || 0)) > ttlMs;
   if (name === 'schedules' && typeof renderUnifiedSchedulesTab === 'function') {
     renderUnifiedSchedulesTab();
+  } else if (name === 'controllers' && autoStale('controllers')) {
+    _autoSubtabLoadedTs.controllers = Date.now();
+    if (typeof loadSavedWemo === 'function') loadSavedWemo();
+    if (typeof loadSmartCharge === 'function') loadSmartCharge();
+    if (typeof loadSolarCharge === 'function') loadSolarCharge();
+  } else if (name === 'insights' && autoStale('insights')) {
+    _autoSubtabLoadedTs.insights = Date.now();
+    if (typeof loadAlgorithmAdvisor === 'function') loadAlgorithmAdvisor();
+    if (typeof resumeAdvisorPollIfRunning === 'function') resumeAdvisorPollIfRunning();
   }
 }
 
@@ -2115,12 +2251,14 @@ $('kasa-creds-clear')?.addEventListener('click', async () => {
   loadKasaCreds();
 });
 
-async function loadSavedKasa() {
+async function loadSavedKasa(forceRefresh = false) {
   const list = $('kasa-list');
   if (!list) return;
-  list.innerHTML = '<div class="auto-empty">Chargement des appareils…</div>';
+  if (!(_savedKasaDevices && _savedKasaDevices.length)) {
+    list.innerHTML = '<div class="auto-empty">Chargement des appareils…</div>';
+  }
   try {
-    const r = await fetch('/api/kasa/saved?refresh=true');
+    const r = await fetch(forceRefresh ? '/api/kasa/saved?refresh=true' : '/api/kasa/saved');
     const j = await r.json();
     _savedKasaDevices = j.devices || [];
     renderSavedKasa(_savedKasaDevices);
@@ -2140,13 +2278,7 @@ function _scheduleSavedKasaPoll() {
       return;
     }
     try {
-      const anyOffline = (_savedKasaDevices || []).some(
-        (d) => d.online === false,
-      );
-      const url = anyOffline
-        ? '/api/kasa/saved?refresh=true'
-        : '/api/kasa/saved';
-      const r = await fetch(url);
+      const r = await fetch('/api/kasa/saved');
       if (!r.ok) return;
       const j = await r.json();
       const next = j.devices || [];
@@ -6403,22 +6535,26 @@ function drawSinopeLocationChart(locId, hist, hours) {
   }, () => ({ xs, padL, padR, w, h, baseY, padT, padB }));
 }
 
+const _sinopeLocHistSeq = {};
 async function loadAndDrawLocationChart(locId, force = false) {
   const hours = _sinopeLocHours[locId] || 24;
   const cacheKey = `${locId}_${hours}`;
   const now = Date.now();
-  let hist = null;
+  const cached = _sinopeLocHistData[cacheKey];
+  let hist = cached ? cached.data : null;
 
-  if (!force && _sinopeLocHistData[cacheKey] && (now - _sinopeLocHistData[cacheKey].ts < 45000)) {
-    hist = _sinopeLocHistData[cacheKey].data;
+  if (!force && cached && (now - cached.ts < 45000)) {
+    drawSinopeLocationChart(locId, hist, hours);
   } else {
+    if (hist) drawSinopeLocationChart(locId, hist, hours);
+    const seq = (_sinopeLocHistSeq[locId] = (_sinopeLocHistSeq[locId] || 0) + 1);
     try {
       const r = await fetch(`/api/sinope/history/location?location_id=${encodeURIComponent(locId)}&hours=${hours}`);
-      if (r.ok) {
-        const j = await r.json();
-        hist = j.history || [];
-        _sinopeLocHistData[cacheKey] = { ts: now, data: hist };
-      }
+      if (!r.ok || seq !== _sinopeLocHistSeq[locId]) return;
+      const j = await r.json();
+      if (seq !== _sinopeLocHistSeq[locId]) return;
+      hist = j.history || [];
+      _sinopeLocHistData[cacheKey] = { ts: Date.now(), data: hist };
     } catch (e) {
       console.warn('Failed to load Sinope location history:', e);
     }
@@ -6631,6 +6767,7 @@ function _renderSinopeDeviceStats(sn, hist) {
   }
 }
 
+const _sinopeDevHistSeq = {};
 async function loadAndDrawDeviceChart(sn, force = false) {
   const hours = _sinopeDevHours[sn] || 24;
   const cacheKey = `${sn}_${hours}`;
@@ -6649,10 +6786,12 @@ async function loadAndDrawDeviceChart(sn, force = false) {
     _renderSinopeDeviceStats(sn, _sinopeDevHistData[cacheKey].data);
   }
 
+  const seq = (_sinopeDevHistSeq[sn] = (_sinopeDevHistSeq[sn] || 0) + 1);
   try {
     const r = await fetch(`/api/sinope/history/device?device_sn=${encodeURIComponent(sn)}&hours=${hours}`);
-    if (r.ok) {
+    if (r.ok && seq === _sinopeDevHistSeq[sn]) {
       const j = await r.json();
+      if (seq !== _sinopeDevHistSeq[sn]) return;
       hist = j.history || [];
       _sinopeDevHistData[cacheKey] = { ts: Date.now(), data: hist };
       drawSinopeDeviceChart(sn, hist, hours);
@@ -6663,7 +6802,9 @@ async function loadAndDrawDeviceChart(sn, force = false) {
   }
 }
 
-function renderSinopeTab() {
+let _sinopeLastRenderedSignature = '';
+
+function renderSinopeTab(force = false) {
   const container = $('sinope-devices-container');
   if (!container) return;
 
@@ -6847,6 +6988,7 @@ function renderSinopeTab() {
   }
 
   if (!devices.length) {
+    _sinopeLastRenderedSignature = '';
     if (!lastStatus) {
       container.innerHTML = `
         <div class="sinope-empty-card" style="text-align:center; padding:36px 16px;">
@@ -6888,6 +7030,7 @@ function renderSinopeTab() {
   }
 
   if (!filtered.length) {
+    _sinopeLastRenderedSignature = '';
     const locObj = locations.find(l => l.id.toLowerCase() === locFilter.toLowerCase());
     const locName = locObj ? locObj.name : locFilter;
     container.innerHTML = `
@@ -7250,6 +7393,25 @@ function renderSinopeTab() {
     return `<span class="sinope-location-plan" style="background:rgba(56,189,248,0.12); border:1px solid rgba(56,189,248,0.3); color:var(--text);" title="Règle automatique active selon la température extérieure (modifiable dans l'onglet Automatisations)">🌤️ Auto : ${parts.join(' · ')}${outTxt}</span>`;
   };
 
+  const _sinopeSig = JSON.stringify({
+    loc: locFilter,
+    unit: isF,
+    occ: locations.map(l => ({ id: l.id, m: l.sinope_occupancy_mode || l.occupancy_mode })),
+    locH: _sinopeLocHours,
+    devH: _sinopeDevHours,
+    open: Array.from(_sinopeOpenDeviceHistories).sort(),
+    devs: filtered.map(d => ({
+      id: d.id, sn: d.device_sn, n: d.name, rn: d.room_name, t: d.device_type,
+      hp: d.heat_level_pct, p: d.power_w, rt: d.room_temp_c, sp: d.setpoint_c,
+      sm: d.setpoint_mode, wt: d.water_temperature_c, on: d.is_on, ol: d.is_online,
+      dr: d.dr_status, tk: d.today_kwh, lk: d.leak_status, dc: d.is_disconnected,
+    })),
+  });
+  if (!force && (_isContainerPointerBusy(container) || _sinopeSig === _sinopeLastRenderedSignature)) {
+    return;
+  }
+  _sinopeLastRenderedSignature = _sinopeSig;
+
   if (locFilter === 'all') {
     const grouped = {};
     filtered.forEach(d => {
@@ -7335,7 +7497,7 @@ function renderSinopeTab() {
       container.querySelectorAll(`.sinope-loc-range-btn[data-loc="${lid}"]`).forEach(b => {
         b.classList.toggle('on', parseInt(b.dataset.hours, 10) === hours);
       });
-      loadAndDrawLocationChart(lid, true);
+      loadAndDrawLocationChart(lid, false);
     });
   });
 
@@ -7369,7 +7531,7 @@ function renderSinopeTab() {
       container.querySelectorAll(`.sinope-dev-range-btn[data-sn="${sn}"]`).forEach(b => {
         b.classList.toggle('on', parseInt(b.dataset.hours, 10) === hours);
       });
-      loadAndDrawDeviceChart(sn, true);
+      loadAndDrawDeviceChart(sn, false);
     });
   });
 
@@ -8709,8 +8871,7 @@ function drawDaikinDeviceChart(devId, hist, hours) {
     const p = plotHist[idx];
     if (!p) return '';
     const d = new Date(p.ts * 1000);
-    const tsStr = d.toLocaleDateString('fr-CA', { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' +
-                  d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+    const tsStr = _fmtDateWeekdayShortMD.format(d) + ' ' + _fmtTimeHM.format(d);
     const inT = p.temp_c != null ? formatTemp(p.temp_c, 1) : '—';
     const outT = p.outdoor_temp_c != null ? formatTemp(p.outdoor_temp_c, 1) : '—';
     const eqSt = p.equipment_status != null ? (eqNames[p.equipment_status] || 'Au repos') : 'Au repos';
@@ -8926,8 +9087,7 @@ function drawDaikinHumidityChart(devId, hist, hours, airthingsSeries = []) {
     const p = timeline[idx];
     if (!p) return '';
     const d = new Date(p.ts * 1000);
-    const tsStr = d.toLocaleDateString('fr-CA', { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' +
-                  d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+    const tsStr = _fmtDateWeekdayShortMD.format(d) + ' ' + _fmtTimeHM.format(d);
     let rows = `<div class="cht-ts">${escapeHtml(tsStr)}</div>`;
     if (p.hum_indoor != null) {
       rows += `<div class="cht-row"><i style="background:#38bdf8; border-radius:50%"></i> Intérieur (Daikin) : <b>${Math.round(p.hum_indoor)} %</b></div>`;
@@ -8959,6 +9119,7 @@ function drawDaikinHumidityChart(devId, hist, hours, airthingsSeries = []) {
   }));
 }
 
+const _daikinDevHistSeq = {};
 async function loadAndDrawDaikinDeviceChart(devId, force = false) {
   const hours = _daikinDevHours[devId] || 24;
   const cacheKey = `${devId}_${hours}`;
@@ -8977,10 +9138,12 @@ async function loadAndDrawDaikinDeviceChart(devId, force = false) {
     drawDaikinHumidityChart(devId, cached.data, hours, cached.airthings || []);
   }
 
+  const seq = (_daikinDevHistSeq[devId] = (_daikinDevHistSeq[devId] || 0) + 1);
   try {
     const r = await fetch(`/api/daikin/history/device?device_sn=daikin_${encodeURIComponent(devId)}&hours=${hours}`);
-    if (r.ok) {
+    if (r.ok && seq === _daikinDevHistSeq[devId]) {
       const j = await r.json();
+      if (seq !== _daikinDevHistSeq[devId]) return;
       const hist = j.history || [];
       const airthings = j.airthings_humidity || [];
       _daikinDevHistData[cacheKey] = { ts: Date.now(), data: hist, airthings };
@@ -9021,28 +9184,32 @@ function renderDaikinTab(force = false) {
 
   filtered.forEach(d => {
     const cid = String(d.id).replace(/^daikin_/, '');
-    if (!_daikinDeviceRules[cid] && !_daikinRulesInFlight[cid]) {
-      loadDaikinDeviceRules(cid);
+    if (_daikinOpenDeviceRules.has(cid) || _daikinOpenDeviceRules.has(String(d.id))) {
+      if (!_daikinDeviceRules[cid] && !_daikinRulesInFlight[cid]) {
+        loadDaikinDeviceRules(cid);
+      }
     }
     const devId = String(d.id);
     const histHours = _daikinDevHours[devId] || 24;
     const cacheKey = `${devId}_${histHours}`;
-    if (!_daikinDevHistData[cacheKey] && !_daikinHistInFlight[devId]) {
-      _daikinHistInFlight[devId] = true;
-      fetch(`/api/daikin/history/device?device_sn=daikin_${encodeURIComponent(devId)}&hours=${histHours}`)
-        .then(r => r.ok ? r.json() : null)
-        .then(j => {
-          if (j && j.history) {
-            const airthings = j.airthings_humidity || [];
-            _daikinDevHistData[cacheKey] = { ts: Date.now(), data: j.history, airthings };
-            if (_daikinOpenDeviceHistories.has(devId)) {
-              drawDaikinDeviceChart(devId, j.history, histHours);
-              drawDaikinHumidityChart(devId, j.history, histHours, airthings);
+    if (_daikinOpenDeviceHistories.has(devId) || _daikinOpenDeviceHistories.has(cid)) {
+      if (!_daikinDevHistData[cacheKey] && !_daikinHistInFlight[devId]) {
+        _daikinHistInFlight[devId] = true;
+        fetch(`/api/daikin/history/device?device_sn=daikin_${encodeURIComponent(devId)}&hours=${histHours}`)
+          .then(r => r.ok ? r.json() : null)
+          .then(j => {
+            if (j && j.history) {
+              const airthings = j.airthings_humidity || [];
+              _daikinDevHistData[cacheKey] = { ts: Date.now(), data: j.history, airthings };
+              if (_daikinOpenDeviceHistories.has(devId)) {
+                drawDaikinDeviceChart(devId, j.history, histHours);
+                drawDaikinHumidityChart(devId, j.history, histHours, airthings);
+              }
             }
-          }
-        })
-        .catch(() => {})
-        .finally(() => { _daikinHistInFlight[devId] = false; });
+          })
+          .catch(() => {})
+          .finally(() => { _daikinHistInFlight[devId] = false; });
+      }
     }
   });
 
@@ -9180,7 +9347,7 @@ function renderDaikinTab(force = false) {
     })),
   });
 
-  const isInteracting = container.contains(document.activeElement) || _daikinOpenDeviceRules.size > 0;
+  const isInteracting = container.contains(document.activeElement) || _isContainerPointerBusy(container) || _daikinOpenDeviceRules.size > 0;
 
   if (!force && sig === _daikinLastRenderedSignature) {
     return;
@@ -9193,6 +9360,7 @@ function renderDaikinTab(force = false) {
   _daikinLastRenderedSignature = sig;
 
   if (!devices.length) {
+    _sinopeLastRenderedSignature = '';
     if (!lastStatus) {
       container.innerHTML = `
         <div class="daikin-empty-card" style="text-align:center; padding:36px 16px;">
@@ -9640,6 +9808,60 @@ function renderDaikinTab(force = false) {
   cardsHtml += '</div>';
   container.innerHTML = cardsHtml;
 
+const _daikinStepTimers = {};
+
+function _setDaikinPending(devId, patch) {
+  const id = String(devId);
+  const prev = _daikinPendingState[id]?.patch || {};
+  _daikinPendingState[id] = { until: Date.now() + 8000, patch: { ...prev, ...patch } };
+  const apply = (list) => {
+    const item = (list || []).find(d => String(d.id) === id);
+    if (item) Object.assign(item, patch);
+  };
+  apply(lastDaikinDevices);
+  if (lastStatus && lastStatus.daikin_devices) apply(lastStatus.daikin_devices);
+  _bumpStatusGen();
+}
+
+async function _flushDaikinSetpoint(devId) {
+  const id = String(devId);
+  const dev = ((lastStatus && lastStatus.daikin_devices) || lastDaikinDevices || []).find(d => String(d.id) === id);
+  if (!dev) return;
+  const sentHeat = dev.heat_setpoint_c != null ? dev.heat_setpoint_c : 21.0;
+  const sentCool = dev.cool_setpoint_c != null ? dev.cool_setpoint_c : 24.0;
+  try {
+    const r = await fetch(`/api/daikin/device/${encodeURIComponent(id)}/msp`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: dev.mode != null ? dev.mode : 1,
+        heat_setpoint: sentHeat,
+        cool_setpoint: sentCool,
+      }),
+    });
+    if (r.ok) {
+      const updated = await r.json();
+      if (_daikinStepTimers[id]) return;
+      const curDev = (lastDaikinDevices || []).find(d => String(d.id) === id);
+      if (curDev && (curDev.heat_setpoint_c !== sentHeat || curDev.cool_setpoint_c !== sentCool)) {
+        return;
+      }
+      if (updated && updated.id) {
+        _setDaikinPending(id, {
+          mode: updated.mode,
+          heat_setpoint_c: updated.heat_setpoint_c,
+          cool_setpoint_c: updated.cool_setpoint_c,
+        });
+      }
+      renderDaikinTab(false);
+    } else {
+      delete _daikinPendingState[id];
+    }
+  } catch (e) {
+    console.warn('Failed to update Daikin setpoint:', e);
+  }
+}
+
   // Wire up Mode button listeners
   container.querySelectorAll('.daikin-mode-btn').forEach(btn => {
     btn.addEventListener('click', async () => {
@@ -9648,7 +9870,9 @@ function renderDaikinTab(force = false) {
       const dev = lastDaikinDevices.find(d => String(d.id) === String(devId));
       if (!dev) return;
 
-      btn.disabled = true;
+      const prevMode = dev.mode;
+      _setDaikinPending(devId, { mode: targetMode });
+      renderDaikinTab(false);
       try {
         const r = await fetch(`/api/daikin/device/${encodeURIComponent(devId)}/msp`, {
           method: 'PUT',
@@ -9661,36 +9885,22 @@ function renderDaikinTab(force = false) {
         });
         if (r.ok) {
           const updated = await r.json();
-          const idx = lastDaikinDevices.findIndex(d => String(d.id) === String(devId));
-          if (idx !== -1) {
-            if (updated && updated.id) {
-              lastDaikinDevices[idx] = updated;
-            } else {
-              lastDaikinDevices[idx].mode = targetMode;
-            }
-          }
-          if (lastStatus && lastStatus.daikin_devices) {
-            const sIdx = lastStatus.daikin_devices.findIndex(d => String(d.id) === String(devId));
-            if (sIdx !== -1) {
-              if (updated && updated.id) {
-                lastStatus.daikin_devices[sIdx] = updated;
-              } else {
-                lastStatus.daikin_devices[sIdx].mode = targetMode;
-              }
-            }
-          }
+          if (updated && updated.id) _setDaikinPending(devId, { mode: updated.mode });
+        } else {
+          _setDaikinPending(devId, { mode: prevMode });
         }
       } catch (e) {
+        _setDaikinPending(devId, { mode: prevMode });
         console.warn('Failed to update Daikin mode:', e);
       } finally {
-        renderDaikinTab(true);
+        renderDaikinTab(false);
       }
     });
   });
 
-  // Wire up Setpoint Step button listeners
+  // Wire up Setpoint Step button listeners (optimistic UI + 450ms debounce)
   container.querySelectorAll('.daikin-btn-step').forEach(btn => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', () => {
       const devId = btn.dataset.dev;
       const type = btn.dataset.type;
       const delta = parseFloat(btn.dataset.delta) || 0;
@@ -9720,45 +9930,21 @@ function renderDaikinTab(force = false) {
         }
       }
 
-      btn.disabled = true;
-      try {
-        const r = await fetch(`/api/daikin/device/${encodeURIComponent(devId)}/msp`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            mode: dev.mode != null ? dev.mode : 1,
-            heat_setpoint: newHeat,
-            cool_setpoint: newCool,
-          }),
+      _setDaikinPending(devId, { heat_setpoint_c: newHeat, cool_setpoint_c: newCool });
+      const card = btn.closest('.daikin-card') || $(`daikin-card-${devId}`);
+      if (card) {
+        card.querySelectorAll('.daikin-sp-controls').forEach(ctrl => {
+          const valEl = ctrl.querySelector('.daikin-sp-val');
+          if (!valEl) return;
+          if (ctrl.querySelector('[data-type="heat"]')) valEl.textContent = formatTemp(newHeat, 1);
+          else if (ctrl.querySelector('[data-type="cool"]')) valEl.textContent = formatTemp(newCool, 1);
         });
-        if (r.ok) {
-          const updated = await r.json();
-          const idx = lastDaikinDevices.findIndex(d => String(d.id) === String(devId));
-          if (idx !== -1) {
-            if (updated && updated.id) {
-              lastDaikinDevices[idx] = updated;
-            } else {
-              lastDaikinDevices[idx].heat_setpoint_c = newHeat;
-              lastDaikinDevices[idx].cool_setpoint_c = newCool;
-            }
-          }
-          if (lastStatus && lastStatus.daikin_devices) {
-            const sIdx = lastStatus.daikin_devices.findIndex(d => String(d.id) === String(devId));
-            if (sIdx !== -1) {
-              if (updated && updated.id) {
-                lastStatus.daikin_devices[sIdx] = updated;
-              } else {
-                lastStatus.daikin_devices[sIdx].heat_setpoint_c = newHeat;
-                lastStatus.daikin_devices[sIdx].cool_setpoint_c = newCool;
-              }
-            }
-          }
-        }
-      } catch (e) {
-        console.warn('Failed to update Daikin setpoint:', e);
-      } finally {
-        renderDaikinTab(true);
       }
+      if (_daikinStepTimers[devId]) clearTimeout(_daikinStepTimers[devId]);
+      _daikinStepTimers[devId] = setTimeout(() => {
+        delete _daikinStepTimers[devId];
+        _flushDaikinSetpoint(devId);
+      }, 450);
     });
   });
 
@@ -9769,9 +9955,10 @@ function renderDaikinTab(force = false) {
       const dev = lastDaikinDevices.find(d => String(d.id) === String(devId));
       if (!dev) return;
 
+      const prevCirc = dev.fan_circulate;
       const newCirc = parseInt(sel.value, 10);
-      dev.fan_circulate = newCirc;
-      sel.disabled = true;
+      _setDaikinPending(devId, { fan_circulate: newCirc, air_clean: { active: false } });
+      renderDaikinTab(false);
       try {
         const r = await fetch(`/api/daikin/device/${encodeURIComponent(devId)}/fan`, {
           method: 'PUT',
@@ -9781,34 +9968,12 @@ function renderDaikinTab(force = false) {
             fan_circulate_speed: dev.fan_circulate_speed != null ? dev.fan_circulate_speed : 0,
           }),
         });
-        if (r.ok) {
-          const updated = await r.json();
-          dev.air_clean = { active: false };
-          const idx = lastDaikinDevices.findIndex(d => String(d.id) === String(devId));
-          if (idx !== -1) {
-            if (updated && updated.id) {
-              lastDaikinDevices[idx] = updated;
-            } else {
-              lastDaikinDevices[idx].fan_circulate = newCirc;
-            }
-            lastDaikinDevices[idx].air_clean = { active: false };
-          }
-          if (lastStatus && lastStatus.daikin_devices) {
-            const sIdx = lastStatus.daikin_devices.findIndex(d => String(d.id) === String(devId));
-            if (sIdx !== -1) {
-              if (updated && updated.id) {
-                lastStatus.daikin_devices[sIdx] = updated;
-              } else {
-                lastStatus.daikin_devices[sIdx].fan_circulate = newCirc;
-              }
-              lastStatus.daikin_devices[sIdx].air_clean = { active: false };
-            }
-          }
-        }
+        if (!r.ok) _setDaikinPending(devId, { fan_circulate: prevCirc });
       } catch (e) {
+        _setDaikinPending(devId, { fan_circulate: prevCirc });
         console.warn('Failed to update Daikin fan mode:', e);
       } finally {
-        renderDaikinTab(true);
+        renderDaikinTab(false);
       }
     });
   });
@@ -9820,9 +9985,10 @@ function renderDaikinTab(force = false) {
       const dev = lastDaikinDevices.find(d => String(d.id) === String(devId));
       if (!dev) return;
 
+      const prevSpeed = dev.fan_circulate_speed;
       const newSpeed = parseInt(sel.value, 10);
-      dev.fan_circulate_speed = newSpeed;
-      sel.disabled = true;
+      _setDaikinPending(devId, { fan_circulate_speed: newSpeed, air_clean: { active: false } });
+      renderDaikinTab(false);
       try {
         const r = await fetch(`/api/daikin/device/${encodeURIComponent(devId)}/fan`, {
           method: 'PUT',
@@ -9832,34 +9998,12 @@ function renderDaikinTab(force = false) {
             fan_circulate_speed: newSpeed,
           }),
         });
-        if (r.ok) {
-          const updated = await r.json();
-          dev.air_clean = { active: false };
-          const idx = lastDaikinDevices.findIndex(d => String(d.id) === String(devId));
-          if (idx !== -1) {
-            if (updated && updated.id) {
-              lastDaikinDevices[idx] = updated;
-            } else {
-              lastDaikinDevices[idx].fan_circulate_speed = newSpeed;
-            }
-            lastDaikinDevices[idx].air_clean = { active: false };
-          }
-          if (lastStatus && lastStatus.daikin_devices) {
-            const sIdx = lastStatus.daikin_devices.findIndex(d => String(d.id) === String(devId));
-            if (sIdx !== -1) {
-              if (updated && updated.id) {
-                lastStatus.daikin_devices[sIdx] = updated;
-              } else {
-                lastStatus.daikin_devices[sIdx].fan_circulate_speed = newSpeed;
-              }
-              lastStatus.daikin_devices[sIdx].air_clean = { active: false };
-            }
-          }
-        }
+        if (!r.ok) _setDaikinPending(devId, { fan_circulate_speed: prevSpeed });
       } catch (e) {
+        _setDaikinPending(devId, { fan_circulate_speed: prevSpeed });
         console.warn('Failed to update Daikin fan speed:', e);
       } finally {
-        renderDaikinTab(true);
+        renderDaikinTab(false);
       }
     });
   });
@@ -9871,39 +10015,22 @@ function renderDaikinTab(force = false) {
       const dev = lastDaikinDevices.find(d => String(d.id) === String(devId));
       if (!dev) return;
 
+      const prevSched = dev.schedule_enabled;
       const nextSched = !dev.schedule_enabled;
-      btn.disabled = true;
+      _setDaikinPending(devId, { schedule_enabled: nextSched });
+      renderDaikinTab(false);
       try {
         const r = await fetch(`/api/daikin/device/${encodeURIComponent(devId)}/schedule`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ schedule_enabled: nextSched }),
         });
-        if (r.ok) {
-          const updated = await r.json();
-          const idx = lastDaikinDevices.findIndex(d => String(d.id) === String(devId));
-          if (idx !== -1) {
-            if (updated && updated.id) {
-              lastDaikinDevices[idx] = updated;
-            } else {
-              lastDaikinDevices[idx].schedule_enabled = nextSched;
-            }
-          }
-          if (lastStatus && lastStatus.daikin_devices) {
-            const sIdx = lastStatus.daikin_devices.findIndex(d => String(d.id) === String(devId));
-            if (sIdx !== -1) {
-              if (updated && updated.id) {
-                lastStatus.daikin_devices[sIdx] = updated;
-              } else {
-                lastStatus.daikin_devices[sIdx].schedule_enabled = nextSched;
-              }
-            }
-          }
-        }
+        if (!r.ok) _setDaikinPending(devId, { schedule_enabled: prevSched });
       } catch (e) {
+        _setDaikinPending(devId, { schedule_enabled: prevSched });
         console.warn('Failed to update Daikin schedule:', e);
       } finally {
-        renderDaikinTab(true);
+        renderDaikinTab(false);
       }
     });
   });
@@ -9916,7 +10043,24 @@ function renderDaikinTab(force = false) {
       if (!dev) return;
 
       const isRunning = Boolean(dev.air_clean && dev.air_clean.active);
-      btn.disabled = true;
+      const prevAirClean = dev.air_clean;
+      const prevCirc = dev.fan_circulate;
+      const prevSpeed = dev.fan_circulate_speed;
+
+      if (!isRunning) {
+        _setDaikinPending(devId, {
+          air_clean: { active: true, duration_s: 10800, remaining_s: 10800, previous_fan_circulate: prevCirc || 0, previous_fan_circulate_speed: prevSpeed || 0 },
+          fan_circulate: 1,
+          fan_circulate_speed: 1,
+        });
+      } else {
+        _setDaikinPending(devId, {
+          air_clean: { active: false },
+          fan_circulate: prevAirClean?.previous_fan_circulate ?? 0,
+          fan_circulate_speed: prevAirClean?.previous_fan_circulate_speed ?? 0,
+        });
+      }
+      renderDaikinTab(false);
 
       try {
         if (!isRunning) {
@@ -9927,49 +10071,23 @@ function renderDaikinTab(force = false) {
           });
           if (r.ok) {
             const data = await r.json();
-            const acState = data.air_clean || {
-              active: true,
-              duration_s: 10800,
-              remaining_s: 10800,
-              previous_fan_circulate: dev.fan_circulate || 0,
-              previous_fan_circulate_speed: dev.fan_circulate_speed || 0,
-            };
-            dev.air_clean = acState;
-            dev.fan_circulate = 1;
-            dev.fan_circulate_speed = 1;
-            if (lastStatus && lastStatus.daikin_devices) {
-              const sDev = lastStatus.daikin_devices.find(d => String(d.id) === String(devId));
-              if (sDev) {
-                sDev.air_clean = acState;
-                sDev.fan_circulate = 1;
-                sDev.fan_circulate_speed = 1;
-              }
-            }
+            if (data.air_clean) _setDaikinPending(devId, { air_clean: data.air_clean });
+          } else {
+            _setDaikinPending(devId, { air_clean: prevAirClean, fan_circulate: prevCirc, fan_circulate_speed: prevSpeed });
           }
         } else {
           const r = await fetch(`/api/daikin/device/${encodeURIComponent(devId)}/air-clean`, {
             method: 'DELETE',
           });
-          if (r.ok) {
-            const prevCirc = (dev.air_clean && dev.air_clean.previous_fan_circulate != null) ? dev.air_clean.previous_fan_circulate : 0;
-            const prevSpeed = (dev.air_clean && dev.air_clean.previous_fan_circulate_speed != null) ? dev.air_clean.previous_fan_circulate_speed : 0;
-            dev.air_clean = { active: false };
-            dev.fan_circulate = prevCirc;
-            dev.fan_circulate_speed = prevSpeed;
-            if (lastStatus && lastStatus.daikin_devices) {
-              const sDev = lastStatus.daikin_devices.find(d => String(d.id) === String(devId));
-              if (sDev) {
-                sDev.air_clean = { active: false };
-                sDev.fan_circulate = prevCirc;
-                sDev.fan_circulate_speed = prevSpeed;
-              }
-            }
+          if (!r.ok) {
+            _setDaikinPending(devId, { air_clean: prevAirClean, fan_circulate: prevCirc, fan_circulate_speed: prevSpeed });
           }
         }
       } catch (e) {
+        _setDaikinPending(devId, { air_clean: prevAirClean, fan_circulate: prevCirc, fan_circulate_speed: prevSpeed });
         console.warn('Failed to toggle Daikin air clean:', e);
       } finally {
-        renderDaikinTab(true);
+        renderDaikinTab(false);
       }
     });
   });
@@ -9981,30 +10099,22 @@ function renderDaikinTab(force = false) {
       const dev = lastDaikinDevices.find(d => String(d.id) === String(devId));
       if (!dev) return;
 
-      btn.disabled = true;
+      const prevAirClean = dev.air_clean;
+      const prevCirc = (dev.air_clean && dev.air_clean.previous_fan_circulate != null) ? dev.air_clean.previous_fan_circulate : 0;
+      const prevSpeed = (dev.air_clean && dev.air_clean.previous_fan_circulate_speed != null) ? dev.air_clean.previous_fan_circulate_speed : 0;
+      _setDaikinPending(devId, { air_clean: { active: false }, fan_circulate: prevCirc, fan_circulate_speed: prevSpeed });
+      renderDaikinTab(false);
       try {
         const r = await fetch(`/api/daikin/device/${encodeURIComponent(devId)}/air-clean`, {
           method: 'DELETE',
         });
-        if (r.ok) {
-          const prevCirc = (dev.air_clean && dev.air_clean.previous_fan_circulate != null) ? dev.air_clean.previous_fan_circulate : 0;
-          const prevSpeed = (dev.air_clean && dev.air_clean.previous_fan_circulate_speed != null) ? dev.air_clean.previous_fan_circulate_speed : 0;
-          dev.air_clean = { active: false };
-          dev.fan_circulate = prevCirc;
-          dev.fan_circulate_speed = prevSpeed;
-          if (lastStatus && lastStatus.daikin_devices) {
-            const sDev = lastStatus.daikin_devices.find(d => String(d.id) === String(devId));
-            if (sDev) {
-              sDev.air_clean = { active: false };
-              sDev.fan_circulate = prevCirc;
-              sDev.fan_circulate_speed = prevSpeed;
-            }
-          }
+        if (!r.ok) {
+          _setDaikinPending(devId, { air_clean: prevAirClean, fan_circulate: dev.fan_circulate, fan_circulate_speed: dev.fan_circulate_speed });
         }
       } catch (e) {
         console.warn('Failed to cancel Daikin air clean:', e);
       } finally {
-        renderDaikinTab(true);
+        renderDaikinTab(false);
       }
     });
   });
@@ -10019,8 +10129,21 @@ function renderDaikinTab(force = false) {
 
       const nextCirc = targetMin === 0 ? 0 : (targetMin === 60 ? 1 : 2);
       const spd = dev.fan_circulate_speed != null ? dev.fan_circulate_speed : 0;
+      const prevPatch = {
+        fan_circulate: dev.fan_circulate,
+        fan_circulate_duration_min: dev.fan_circulate_duration_min,
+        fan_circulate_configured_min: dev.fan_circulate_configured_min,
+        air_clean: dev.air_clean,
+      };
+      const optPatch = {
+        fan_circulate: nextCirc,
+        fan_circulate_duration_min: targetMin,
+        air_clean: { active: false },
+      };
+      if (targetMin > 0 && targetMin < 60) optPatch.fan_circulate_configured_min = targetMin;
+      _setDaikinPending(devId, optPatch);
+      renderDaikinTab(false);
 
-      btn.disabled = true;
       try {
         const r = await fetch(`/api/daikin/device/${encodeURIComponent(devId)}/fan`, {
           method: 'PUT',
@@ -10031,25 +10154,12 @@ function renderDaikinTab(force = false) {
             fan_circulate_duration_min: targetMin,
           }),
         });
-        if (r.ok) {
-          const applyLocal = (list) => {
-            const item = (list || []).find(d => String(d.id) === String(devId));
-            if (item) {
-              item.fan_circulate = nextCirc;
-              item.fan_circulate_duration_min = targetMin;
-              if (targetMin > 0 && targetMin < 60) {
-                item.fan_circulate_configured_min = targetMin;
-              }
-              item.air_clean = { active: false };
-            }
-          };
-          applyLocal(lastDaikinDevices);
-          if (lastStatus && lastStatus.daikin_devices) applyLocal(lastStatus.daikin_devices);
-        }
+        if (!r.ok) _setDaikinPending(devId, prevPatch);
       } catch (e) {
+        _setDaikinPending(devId, prevPatch);
         console.warn('Failed to update Daikin fan duration:', e);
       } finally {
-        renderDaikinTab(true);
+        renderDaikinTab(false);
       }
     });
   });
@@ -10058,6 +10168,10 @@ function renderDaikinTab(force = false) {
   const updateFanWindow = async (devId, startStr, stopStr) => {
     const dev = ((lastStatus && lastStatus.daikin_devices) || lastDaikinDevices || []).find(d => String(d.id) === String(devId));
     if (!dev) return;
+    const prevStart = dev.fan_circulate_start_time;
+    const prevStop = dev.fan_circulate_stop_time;
+    _setDaikinPending(devId, { fan_circulate_start_time: startStr, fan_circulate_stop_time: stopStr });
+    renderDaikinTab(false);
     try {
       const r = await fetch(`/api/daikin/device/${encodeURIComponent(devId)}/fan`, {
         method: 'PUT',
@@ -10069,21 +10183,12 @@ function renderDaikinTab(force = false) {
           fan_circulate_stop: stopStr,
         }),
       });
-      if (r.ok) {
-        const applyLocal = (list) => {
-          const item = (list || []).find(d => String(d.id) === String(devId));
-          if (item) {
-            item.fan_circulate_start_time = startStr;
-            item.fan_circulate_stop_time = stopStr;
-          }
-        };
-        applyLocal(lastDaikinDevices);
-        if (lastStatus && lastStatus.daikin_devices) applyLocal(lastStatus.daikin_devices);
-      }
+      if (!r.ok) _setDaikinPending(devId, { fan_circulate_start_time: prevStart, fan_circulate_stop_time: prevStop });
     } catch (e) {
+      _setDaikinPending(devId, { fan_circulate_start_time: prevStart, fan_circulate_stop_time: prevStop });
       console.warn('Failed to update Daikin fan window:', e);
     } finally {
-      renderDaikinTab(true);
+      renderDaikinTab(false);
     }
   };
 
@@ -10163,7 +10268,7 @@ function renderDaikinTab(force = false) {
       container.querySelectorAll(`.daikin-dev-range-picker[data-dev="${devId}"] button`).forEach(b => {
         b.classList.toggle('on', parseInt(b.dataset.hours, 10) === hours);
       });
-      loadAndDrawDaikinDeviceChart(devId, true);
+      loadAndDrawDaikinDeviceChart(devId, false);
     });
   });
 
@@ -10588,8 +10693,7 @@ function drawHiloMeterChart(hist, hours, opts = {}) {
     const p = plotHist[idx];
     if (!p) return '';
     const d = new Date(p.ts * 1000);
-    const tsStr = d.toLocaleDateString('fr-CA', { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' +
-                  d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+    const tsStr = _fmtDateWeekdayShortMD.format(d) + ' ' + _fmtTimeHM.format(d);
     const pwr = Math.round(p.power_w || 0);
     const nrg = p.energy_wh != null ? (p.energy_wh >= 1000 ? (p.energy_wh / 1000).toFixed(2) + ' kWh' : Math.round(p.energy_wh) + ' Wh') : '—';
     const label = isEstimated ? 'Puissance estimée (Chalet)' : 'Puissance compteur';
@@ -10602,6 +10706,7 @@ function drawHiloMeterChart(hist, hours, opts = {}) {
   }, () => ({ xs, padL, padR, w, h, baseY, padT, padB }));
 }
 
+let _hiloMeterHistSeq = 0;
 async function loadAndDrawHiloMeterChart(force = false) {
   const canvas = $('chart-hilo-meter');
   if (!canvas) return;
@@ -10639,13 +10744,17 @@ async function loadAndDrawHiloMeterChart(force = false) {
     if (!force && _hiloMeterHistData[cacheKey] && (now - _hiloMeterHistData[cacheKey].ts < 45000)) {
       hist = _hiloMeterHistData[cacheKey].data;
     } else {
+      if (_hiloMeterHistData[cacheKey]?.data) {
+        drawHiloMeterChart(_hiloMeterHistData[cacheKey].data, hours, { isEstimated: true, peakWindows });
+      }
+      const seq = ++_hiloMeterHistSeq;
       try {
         const r = await fetch(`/api/hilo/history/estimated?location_id=chalet&hours=${hours}`);
-        if (r.ok) {
-          const j = await r.json();
-          hist = j.history || [];
-          _hiloMeterHistData[cacheKey] = { ts: now, data: hist };
-        }
+        if (!r.ok || seq !== _hiloMeterHistSeq) return;
+        const j = await r.json();
+        if (seq !== _hiloMeterHistSeq) return;
+        hist = j.history || [];
+        _hiloMeterHistData[cacheKey] = { ts: Date.now(), data: hist };
       } catch (e) {
         console.warn('Failed to fetch Chalet estimated history:', e);
       }
@@ -10678,13 +10787,17 @@ async function loadAndDrawHiloMeterChart(force = false) {
   if (!force && _hiloMeterHistData[cacheKey] && (now - _hiloMeterHistData[cacheKey].ts < 45000)) {
     hist = _hiloMeterHistData[cacheKey].data;
   } else {
+    if (_hiloMeterHistData[cacheKey]?.data) {
+      drawHiloMeterChart(_hiloMeterHistData[cacheKey].data, hours, { isEstimated: false, peakWindows });
+    }
+    const seq = ++_hiloMeterHistSeq;
     try {
       const r = await fetch(`/api/hilo/history/meter?device_sn=${encodeURIComponent(meterSn)}&hours=${hours}`);
-      if (r.ok) {
-        const j = await r.json();
-        hist = j.history || [];
-        _hiloMeterHistData[cacheKey] = { ts: now, data: hist };
-      }
+      if (!r.ok || seq !== _hiloMeterHistSeq) return;
+      const j = await r.json();
+      if (seq !== _hiloMeterHistSeq) return;
+      hist = j.history || [];
+      _hiloMeterHistData[cacheKey] = { ts: Date.now(), data: hist };
     } catch (e) {
       console.warn('Failed to fetch Hilo meter history:', e);
     }
@@ -10716,7 +10829,7 @@ function initHiloTab() {
       document.querySelectorAll('#hilo-meter-ranges .hilo-range-btn').forEach(b => {
         b.classList.toggle('on', parseInt(b.dataset.hours || '24', 10) === _hiloMeterHours);
       });
-      loadAndDrawHiloMeterChart(true);
+      loadAndDrawHiloMeterChart(false);
     });
   });
 
@@ -11791,10 +11904,22 @@ function renderThinqApplianceCard(d) {
 }
 
 async function toggleThinqExpressFreeze(deviceId, locationId, turnOn) {
+  const targetOn = Boolean(turnOn);
+  const lists = [lastThinqDevices, lastStatus && lastStatus.thinq_devices];
+  let prevVal;
+  for (const list of lists) {
+    const dev = (list || []).find(d => String(d.device_id) === String(deviceId));
+    if (dev) {
+      if (prevVal === undefined) prevVal = dev.express_freeze;
+      dev.express_freeze = targetOn;
+    }
+  }
+  _bumpStatusGen();
+  if (activeTab === 'thinq') renderThinqTab(false);
   try {
     const payload = {
       refrigeration: {
-        expressFreeze: turnOn ? 'START' : 'STOP'
+        expressFreeze: targetOn ? 'START' : 'STOP'
       }
     };
     const res = await fetch(`/api/thinq/device/${encodeURIComponent(deviceId)}/control`, {
@@ -11806,13 +11931,25 @@ async function toggleThinqExpressFreeze(deviceId, locationId, turnOn) {
       }),
     });
     if (res.ok) {
-      showToast(turnOn ? 'Congélation express activée.' : 'Congélation express arrêtée.', 'info');
+      showToast(targetOn ? 'Congélation express activée.' : 'Congélation express arrêtée.', 'info');
       setTimeout(() => renderThinqTab(true), 1500);
     } else {
+      for (const list of lists) {
+        const dev = (list || []).find(d => String(d.device_id) === String(deviceId));
+        if (dev) dev.express_freeze = prevVal;
+      }
+      _bumpStatusGen();
+      if (activeTab === 'thinq') renderThinqTab(false);
       const err = await res.json().catch(() => ({}));
       showToast(`Échec de la commande : ${err.detail || 'Impossible de modifier la congélation express'}`, 'error');
     }
   } catch (e) {
+    for (const list of lists) {
+      const dev = (list || []).find(d => String(d.device_id) === String(deviceId));
+      if (dev) dev.express_freeze = prevVal;
+    }
+    _bumpStatusGen();
+    if (activeTab === 'thinq') renderThinqTab(false);
     showToast(`Erreur réseau : ${e.message}`, 'error');
   }
 }
@@ -12189,8 +12326,7 @@ function drawMideaDeviceChart(devId, hist, hours, summary) {
     const p = plotHist[idx];
     if (!p) return '';
     const d = new Date(p.ts * 1000);
-    const tsStr = d.toLocaleDateString('fr-CA', { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' +
-                  d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+    const tsStr = _fmtDateWeekdayShortMD.format(d) + ' ' + _fmtTimeHM.format(d);
     const curH = p.current_humidity != null ? `${Math.round(p.current_humidity)} %` : '—';
     const tgtH = p.target_humidity != null ? `${Math.round(p.target_humidity)} %` : '—';
     const stLabel = statusLabels[p.equipment_status] || 'Inconnu';
@@ -12212,6 +12348,7 @@ function drawMideaDeviceChart(devId, hist, hours, summary) {
   }, () => ({ xs, padL, padR, w, h, baseY, padT, padB }));
 }
 
+const _mideaDevHistSeq = {};
 async function loadAndDrawMideaDeviceChart(devId, force = false) {
   const hours = _mideaDevHours[devId] || 24;
   const cacheKey = `${devId}_${hours}`;
@@ -12221,11 +12358,18 @@ async function loadAndDrawMideaDeviceChart(devId, force = false) {
   if (!force && _mideaDevHistData[cacheKey] && (now - _mideaDevHistData[cacheKey].ts < 45000)) {
     histData = _mideaDevHistData[cacheKey];
   } else {
+    if (_mideaDevHistData[cacheKey]) {
+      const c = _mideaDevHistData[cacheKey];
+      drawMideaDeviceChart(devId, c.data, hours, c.summary);
+      updateMideaRuntimeChips(devId, c.summary);
+    }
+    const seq = (_mideaDevHistSeq[devId] = (_mideaDevHistSeq[devId] || 0) + 1);
     try {
       const r = await fetch(`/api/midea/history/device?device_sn=midea_${encodeURIComponent(devId)}&hours=${hours}`);
-      if (r.ok) {
+      if (r.ok && seq === _mideaDevHistSeq[devId]) {
         const j = await r.json();
-        histData = { ts: now, data: j.history || [], summary: j.summary || {} };
+        if (seq !== _mideaDevHistSeq[devId]) return;
+        histData = { ts: Date.now(), data: j.history || [], summary: j.summary || {} };
         _mideaDevHistData[cacheKey] = histData;
       }
     } catch (e) {
@@ -12870,7 +13014,7 @@ async function renderMideaTab(force = false) {
     })),
   });
 
-  const isInteracting = container.contains(document.activeElement);
+  const isInteracting = container.contains(document.activeElement) || _isContainerPointerBusy(container);
 
   if (!force && sig === _mideaLastRenderedSignature) {
     return;
@@ -13085,8 +13229,25 @@ async function renderMideaTab(force = false) {
   container.querySelectorAll('.midea-step-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       const devId = btn.dataset.id;
-      const val = parseInt(btn.dataset.val, 10);
-      sendMideaControl(devId, { target_humidity: val }, btn);
+      const dev = (lastMideaDevices || []).find(d => String(d.device_id) === String(devId));
+      const stepDelta = (btn.textContent || '').includes('−') || (btn.getAttribute('aria-label') || '').includes('Baisser') ? -5 : 5;
+      const curHum = Number(dev?.target_humidity ?? parseInt(btn.dataset.val, 10) - stepDelta) || 50;
+      const nextVal = Math.max(30, Math.min(80, curHum + stepDelta));
+      _setMideaPending(devId, { target_humidity: nextVal });
+      const card = btn.closest('.midea-device-card');
+      if (card) {
+        const valEl = card.querySelector('.midea-target-step-val');
+        if (valEl) valEl.textContent = `${nextVal} %`;
+        card.querySelectorAll('.midea-step-btn').forEach(sb => {
+          const isDec = (sb.textContent || '').includes('−') || (sb.getAttribute('aria-label') || '').includes('Baisser');
+          sb.dataset.val = String(isDec ? Math.max(30, nextVal - 5) : Math.min(80, nextVal + 5));
+        });
+      }
+      if (_mideaStepTimers[devId]) clearTimeout(_mideaStepTimers[devId]);
+      _mideaStepTimers[devId] = setTimeout(() => {
+        delete _mideaStepTimers[devId];
+        sendMideaControl(devId, { target_humidity: nextVal });
+      }, 450);
     });
   });
 
@@ -13143,7 +13304,7 @@ async function renderMideaTab(force = false) {
       if (picker) {
         picker.querySelectorAll('button').forEach(b => b.classList.toggle('on', parseInt(b.dataset.hours, 10) === hours));
       }
-      loadAndDrawMideaDeviceChart(devId, true);
+      loadAndDrawMideaDeviceChart(devId, false);
     });
   });
 
@@ -13180,7 +13341,8 @@ async function renderMideaTab(force = false) {
         loadMideaDeviceSchedule(devId);
       }
     }
-    if (!_mideaDeviceSchedules[devId]) {
+    if (!_mideaDeviceSchedules[devId] && !_mideaSchedInFlight[devId]) {
+      _mideaSchedInFlight[devId] = true;
       fetch(`/api/midea/device/${encodeURIComponent(devId)}/schedule`)
         .then(r => r.ok ? r.json() : null)
         .then(j => {
@@ -13198,7 +13360,8 @@ async function renderMideaTab(force = false) {
             }
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => { _mideaSchedInFlight[devId] = false; });
     }
   });
 
@@ -13215,8 +13378,34 @@ async function renderMideaTab(force = false) {
   }
 }
 
+const _mideaStepTimers = {};
+const _mideaSchedInFlight = {};
+
+function _setMideaPending(deviceId, patch) {
+  const id = String(deviceId);
+  const prev = _mideaPendingState[id]?.patch || {};
+  _mideaPendingState[id] = { until: Date.now() + 8000, patch: { ...prev, ...patch } };
+  const apply = (list) => {
+    const item = (list || []).find(d => String(d.device_id) === id);
+    if (item) Object.assign(item, patch);
+  };
+  apply(lastMideaDevices);
+  if (lastStatus && lastStatus.midea_devices) apply(lastStatus.midea_devices);
+  _bumpStatusGen();
+}
+
 async function sendMideaControl(deviceId, payload, btn = null) {
-  if (btn) btn.disabled = true;
+  const dev = (lastMideaDevices || []).find(d => String(d.device_id) === String(deviceId));
+  const prevPatch = {};
+  if (dev) {
+    Object.keys(payload || {}).forEach(k => { prevPatch[k] = dev[k]; });
+  }
+  _setMideaPending(deviceId, payload);
+  renderMideaTab(false);
+  if (activeTab === 'home' && typeof renderHomeOverviewTab === 'function') {
+    renderHomeOverviewTab(false);
+  }
+
   try {
     const res = await fetch(`/api/midea/device/${encodeURIComponent(deviceId)}/control`, {
       method: 'POST',
@@ -13225,24 +13414,27 @@ async function sendMideaControl(deviceId, payload, btn = null) {
     });
     if (res.ok) {
       const updated = await res.json();
-      for (const d of lastMideaDevices) {
-        if (d.device_id === deviceId) {
-          Object.assign(d, updated);
-          break;
+      if (updated && typeof updated === 'object') {
+        for (const list of [lastMideaDevices, lastStatus && lastStatus.midea_devices]) {
+          const item = (list || []).find(d => String(d.device_id) === String(deviceId));
+          if (item) Object.assign(item, updated);
         }
+        _bumpStatusGen();
       }
-      renderMideaTab();
+      renderMideaTab(false);
       if (activeTab === 'home' && typeof renderHomeOverviewTab === 'function') {
-        renderHomeOverviewTab();
+        renderHomeOverviewTab(false);
       }
     } else {
+      _setMideaPending(deviceId, prevPatch);
+      renderMideaTab(false);
       const err = await res.json().catch(() => ({}));
       showToast(`Erreur de commande : ${err.detail || 'Échec de la commande'}`, 'error');
     }
   } catch (e) {
+    _setMideaPending(deviceId, prevPatch);
+    renderMideaTab(false);
     showToast(`Erreur réseau : ${e.message}`, 'error');
-  } finally {
-    if (btn) btn.disabled = false;
   }
 }
 
@@ -14185,11 +14377,12 @@ function wireTeslaCardListeners(container) {
       if (parent) {
         parent.querySelectorAll('button').forEach(b => b.classList.toggle('active', b === btn));
       }
-      loadAndDrawTeslaDeviceChart(sn, true);
+      loadAndDrawTeslaDeviceChart(sn, false);
     });
   });
 }
 
+const _teslaDevHistSeq = {};
 async function loadAndDrawTeslaDeviceChart(sn, force = false) {
   const hours = _teslaDevHours[sn] || 24;
   const cacheKey = `${sn}_${hours}`;
@@ -14203,10 +14396,12 @@ async function loadAndDrawTeslaDeviceChart(sn, force = false) {
 
   const needsFetch = force || !cached || (now - cached.ts >= 45000);
   if (needsFetch) {
+    const seq = (_teslaDevHistSeq[sn] = (_teslaDevHistSeq[sn] || 0) + 1);
     try {
       const r = await fetch(`/api/tesla/history/device?device_sn=${encodeURIComponent(sn)}&hours=${hours}`);
-      if (r.ok) {
+      if (r.ok && seq === _teslaDevHistSeq[sn]) {
         const j = await r.json();
+        if (seq !== _teslaDevHistSeq[sn]) return;
         const hist = j.history || [];
         _teslaDevHistData[cacheKey] = { ts: Date.now(), data: hist };
         drawTeslaDeviceChart(sn, hist, hours);
@@ -14325,8 +14520,7 @@ function drawTeslaDeviceChart(sn, hist, hours) {
     const p = plotHist[idx];
     if (!p) return '';
     const d = new Date(p.ts * 1000);
-    const tsStr = d.toLocaleDateString('fr-CA', { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' +
-                  d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+    const tsStr = _fmtDateWeekdayShortMD.format(d) + ' ' + _fmtTimeHM.format(d);
     const kw = (p.power_w || 0) / 1000;
     let rows = `
       <div class="cht-ts">${escapeHtml(tsStr)}</div>
@@ -14474,6 +14668,8 @@ function _isKasaPlug(dev) {
   return t.includes('plug') || t.includes('outlet') ||
          m.startsWith('KP') || m.startsWith('EP') || m.startsWith('HS1');
 }
+
+let _kasaLastRenderedSignature = '';
 
 async function renderKasaTab(forceRefresh = false) {
   const container = $('kasa-devices-container');
@@ -14676,6 +14872,7 @@ async function renderKasaTab(forceRefresh = false) {
   });
 
   if (filtered.length === 0) {
+    _kasaLastRenderedSignature = '';
     container.innerHTML = `
       <div class="card" style="grid-column: 1 / -1; text-align: center; padding: 36px 20px;">
         <div style="font-size: 32px; margin-bottom: 8px;">🔍</div>
@@ -14685,6 +14882,28 @@ async function renderKasaTab(forceRefresh = false) {
     `;
     return;
   }
+
+  const kasaSig = JSON.stringify({
+    loc: _kasaLocFilter,
+    typ: _kasaTypeFilter,
+    editHost: _wemoEditingHost,
+    kOpen: Array.from(_kasaExpandedDrawers).sort(),
+    wOpen: Array.from(_wemoExpandedDrawers).sort(),
+    mOpen: Array.from(_myqExpandedDrawers).sort(),
+    kH: _kasaDevHours,
+    wH: _wemoDevHours,
+    mH: _myqDevHours,
+    fb: _wemoRenameFeedback,
+    devs: filtered.map(d => ({
+      b: d._brand, id: d.id, h: d.host, a: d.alias, n: d.name, on: d.is_on,
+      ol: d.online, st: d.status, pw: d.power_w, tk: d.today_kwh, rt: d.today_runtime_min,
+      ds: d.door_state, io: d.is_open, om: d.open_minutes_today, cc: d.can_close, loc: d.location_id,
+    })),
+  });
+  if (!forceRefresh && (_isContainerPointerBusy(container) || container.contains(document.activeElement) || kasaSig === _kasaLastRenderedSignature)) {
+    return;
+  }
+  _kasaLastRenderedSignature = kasaSig;
 
   // Render unified myQ + Kasa + WeMo cards
   container.innerHTML = filtered.map(d => {
@@ -15182,32 +15401,48 @@ function openMyqInSettings(doorId) {
 }
 
 async function closeMyqDoor(doorId, btnEl) {
-  if (btnEl) {
-    btnEl.disabled = true;
-    btnEl.innerHTML = '<span class="spinner" aria-hidden="true" style="width:14px;height:14px;margin-right:6px;"></span> Envoi IFTTT…';
-  }
+  const prevDoor = (lastMyqDevices || []).find(d => String(d.id) === String(doorId));
+  const prevState = prevDoor ? { door_state: prevDoor.door_state, is_open: prevDoor.is_open } : null;
+  _myqPendingState[String(doorId)] = { until: Date.now() + 10000, patch: { door_state: 'closing', is_open: false } };
+  lastMyqDevices = (lastMyqDevices || []).map(d => String(d.id) === String(doorId) ? { ...d, door_state: 'closing', is_open: false } : d);
+  if (lastStatus?.myq_devices) lastStatus.myq_devices = lastStatus.myq_devices.map(d => String(d.id) === String(doorId) ? { ...d, door_state: 'closing', is_open: false } : d);
+  _bumpStatusGen();
+  if (activeTab === 'kasa') renderKasaTab(false);
   try {
     const r = await fetch(`/api/myq/device/${encodeURIComponent(doorId)}/close`, { method: 'POST' });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) {
+      delete _myqPendingState[String(doorId)];
+      if (prevState) lastMyqDevices = (lastMyqDevices || []).map(d => String(d.id) === String(doorId) ? { ...d, ...prevState } : d);
       if (typeof showToast === 'function') showToast('Échec fermeture myQ : ' + (j.detail || r.status), 'error');
       renderKasaTab(false);
       return;
     }
     if (j.device) {
       lastMyqDevices = (lastMyqDevices || []).map((d) => (d.id === j.device.id ? j.device : d));
+      if (lastStatus?.myq_devices) lastStatus.myq_devices = lastStatus.myq_devices.map((d) => (d.id === j.device.id ? j.device : d));
       saveStoredCache('myq_devices', lastMyqDevices);
+      _bumpStatusGen();
     }
     if (typeof showToast === 'function') showToast('Commande « Fermer » envoyée à myQ via IFTTT', 'success');
     if (activeTab === 'kasa') renderKasaTab(false);
   } catch (e) {
+    delete _myqPendingState[String(doorId)];
+    if (prevState) lastMyqDevices = (lastMyqDevices || []).map(d => String(d.id) === String(doorId) ? { ...d, ...prevState } : d);
     if (typeof showToast === 'function') showToast('Erreur réseau myQ : ' + (e.message || e), 'error');
     if (activeTab === 'kasa') renderKasaTab(false);
   }
 }
 
 async function syncMyqDoorState(doorId, targetState, btnEl) {
-  if (btnEl) btnEl.disabled = true;
+  const nextIsOpen = targetState === 'open' || targetState === 'opening' || targetState === 'stopped';
+  const prevDoor = (lastMyqDevices || []).find(d => String(d.id) === String(doorId));
+  const prevState = prevDoor ? { door_state: prevDoor.door_state, is_open: prevDoor.is_open } : null;
+  _myqPendingState[String(doorId)] = { until: Date.now() + 8000, patch: { door_state: targetState, is_open: nextIsOpen } };
+  lastMyqDevices = (lastMyqDevices || []).map(d => String(d.id) === String(doorId) ? { ...d, door_state: targetState, is_open: nextIsOpen } : d);
+  if (lastStatus?.myq_devices) lastStatus.myq_devices = lastStatus.myq_devices.map(d => String(d.id) === String(doorId) ? { ...d, door_state: targetState, is_open: nextIsOpen } : d);
+  _bumpStatusGen();
+  if (activeTab === 'kasa') renderKasaTab(false);
   try {
     const r = await fetch(`/api/myq/device/${encodeURIComponent(doorId)}/state`, {
       method: 'POST',
@@ -15217,11 +15452,19 @@ async function syncMyqDoorState(doorId, targetState, btnEl) {
     const j = await r.json().catch(() => ({}));
     if (r.ok && j.device) {
       lastMyqDevices = (lastMyqDevices || []).map((d) => (d.id === j.device.id ? j.device : d));
+      if (lastStatus?.myq_devices) lastStatus.myq_devices = lastStatus.myq_devices.map((d) => (d.id === j.device.id ? j.device : d));
       saveStoredCache('myq_devices', lastMyqDevices);
+      _bumpStatusGen();
+      if (activeTab === 'kasa') renderKasaTab(false);
+    } else if (!r.ok && prevState) {
+      delete _myqPendingState[String(doorId)];
+      lastMyqDevices = (lastMyqDevices || []).map(d => String(d.id) === String(doorId) ? { ...d, ...prevState } : d);
       if (activeTab === 'kasa') renderKasaTab(false);
     }
-  } finally {
-    if (btnEl) btnEl.disabled = false;
+  } catch (_) {
+    delete _myqPendingState[String(doorId)];
+    if (prevState) lastMyqDevices = (lastMyqDevices || []).map(d => String(d.id) === String(doorId) ? { ...d, ...prevState } : d);
+    if (activeTab === 'kasa') renderKasaTab(false);
   }
 }
 
@@ -15249,7 +15492,7 @@ async function setMyqDevHistoryHours(sn, doorId, hours) {
       b.classList.toggle('on', bHours === hours || (hours === 168 && b.textContent.includes('7j')));
     });
   }
-  await loadMyqDeviceHistory(sn, doorId, true);
+  await loadMyqDeviceHistory(sn, doorId, false);
 }
 
 async function loadMyqDeviceHistory(sn, doorId, force = false) {
@@ -15425,7 +15668,7 @@ async function setKasaDevHistoryHours(sn, host, hours) {
       b.classList.toggle('on', bHours === hours || (hours === 168 && b.textContent.includes('7j')));
     });
   }
-  await loadKasaDeviceHistory(sn, host, true);
+  await loadKasaDeviceHistory(sn, host, false);
 }
 
 function _renderKasaDeviceStats(sn, hist) {
@@ -15617,8 +15860,7 @@ function drawKasaDeviceChart(sn, host, hist, hours) {
     const p = plotHist[idx];
     if (!p) return '';
     const d = new Date(p.ts * 1000);
-    const tsStr = d.toLocaleDateString('fr-CA', { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' +
-                  d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+    const tsStr = _fmtDateWeekdayShortMD.format(d) + ' ' + _fmtTimeHM.format(d);
     const isStOn = (p.equipment_status || 0) === 1;
     const stLabel = isStOn ? '<span style="color:#10b981;font-weight:700">● Marche</span>' : '<span style="color:#94a3b8">○ Arrêt</span>';
     const pwrStr = p.power_w != null && p.power_w > 0 ? `<br><b>Puissance :</b> ${p.power_w.toFixed(1)} W` : '';
@@ -15627,10 +15869,18 @@ function drawKasaDeviceChart(sn, host, hist, hours) {
 }
 
 async function toggleKasaDevice(host, targetOn, btnEl) {
-  if (btnEl) {
-    btnEl.disabled = true;
-    btnEl.innerHTML = `<span class="spinner" aria-hidden="true" style="width:14px; height:14px; margin-right:6px;"></span> Commutation…`;
-  }
+  const prev = (lastKasaDevices || []).find(d => d.host === host)?.is_on;
+  const applyOpt = (patch) => {
+    _kasaPendingState[host] = { until: Date.now() + 8000, patch };
+    for (const list of [lastKasaDevices, lastStatus && lastStatus.kasa_devices]) {
+      const item = (list || []).find(d => d.host === host);
+      if (item) Object.assign(item, patch);
+    }
+    _bumpStatusGen();
+  };
+  applyOpt(targetOn ? { is_on: true } : { is_on: false, power_w: 0 });
+  saveStoredCache('kasa_devices', lastKasaDevices);
+  renderKasaTab(false);
   try {
     const res = await fetch(`/api/kasa/device/${encodeURIComponent(host)}/toggle`, {
       method: 'POST',
@@ -15641,21 +15891,28 @@ async function toggleKasaDevice(host, targetOn, btnEl) {
       const data = await res.json();
       if (data.device) {
         const idx = lastKasaDevices.findIndex(d => d.host === host);
-        if (idx !== -1) {
-          lastKasaDevices[idx] = { ...lastKasaDevices[idx], ...data.device };
+        if (idx !== -1) lastKasaDevices[idx] = { ...lastKasaDevices[idx], ...data.device };
+        if (lastStatus?.kasa_devices) {
+          const sIdx = lastStatus.kasa_devices.findIndex(d => d.host === host);
+          if (sIdx !== -1) lastStatus.kasa_devices[sIdx] = { ...lastStatus.kasa_devices[sIdx], ...data.device };
         }
         saveStoredCache('kasa_devices', lastKasaDevices);
+        _bumpStatusGen();
       }
-      renderKasaTab();
+      renderKasaTab(false);
     } else {
+      delete _kasaPendingState[host];
+      applyOpt({ is_on: prev });
       const err = await res.json().catch(() => ({}));
       showToast(`Échec de commutation Kasa : ${err.detail || 'Erreur réseau'}`, 'err');
-      renderKasaTab();
+      renderKasaTab(false);
     }
   } catch (e) {
+    delete _kasaPendingState[host];
+    applyOpt({ is_on: prev });
     console.warn('Failed to toggle Kasa device:', e);
     showToast(`Échec de commutation Kasa : ${e.message || e}`, 'err');
-    renderKasaTab();
+    renderKasaTab(false);
   }
 }
 
@@ -15997,7 +16254,7 @@ async function setWemoDevHistoryHours(sn, host, hours) {
       b.classList.toggle('on', bHours === hours || (hours === 168 && b.textContent.includes('7j')));
     });
   }
-  await loadWemoDeviceHistory(sn, host, true);
+  await loadWemoDeviceHistory(sn, host, false);
 }
 
 function _renderWemoDeviceStats(sn, hist) {
@@ -16169,8 +16426,7 @@ function drawWemoDeviceChart(sn, host, hist, hours) {
     const p = plotHist[idx];
     if (!p) return '';
     const d = new Date(p.ts * 1000);
-    const tsStr = d.toLocaleDateString('fr-CA', { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' +
-                  d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+    const tsStr = _fmtDateWeekdayShortMD.format(d) + ' ' + _fmtTimeHM.format(d);
     const isStOn = (p.equipment_status || 0) === 1;
     const stLabel = isStOn ? '<span style="color:#10b981;font-weight:700">● Marche</span>' : '<span style="color:#94a3b8">○ Arrêt</span>';
     const pwrStr = p.power_w != null && p.power_w > 0 ? `<br><b>Puissance :</b> ${p.power_w.toFixed(1)} W` : '';
@@ -16179,10 +16435,19 @@ function drawWemoDeviceChart(sn, host, hist, hours) {
 }
 
 async function toggleWemoDevice(host, targetOn, btnEl) {
-  if (btnEl) {
-    btnEl.disabled = true;
-    btnEl.innerHTML = `<span class="spinner" aria-hidden="true" style="width:14px; height:14px; margin-right:6px;"></span> Commutation…`;
-  }
+  const prev = (lastWemoDevices || []).find(d => d.host === host)?.is_on;
+  const applyWemoOpt = (patch) => {
+    _wemoPendingState[host] = { until: Date.now() + 8000, patch };
+    for (const list of [lastWemoDevices, lastStatus && lastStatus.wemo_devices]) {
+      const item = (list || []).find(d => d.host === host);
+      if (item) Object.assign(item, patch);
+    }
+    _bumpStatusGen();
+  };
+  applyWemoOpt(targetOn ? { is_on: true } : { is_on: false, power_w: 0 });
+  saveStoredCache('wemo_devices', lastWemoDevices);
+  if (activeTab === 'kasa') renderKasaTab(false);
+  else renderWemoTab(false);
   try {
     const res = await fetch(`/api/wemo/device/${encodeURIComponent(host)}/toggle`, {
       method: 'POST',
@@ -16193,20 +16458,29 @@ async function toggleWemoDevice(host, targetOn, btnEl) {
       const data = await res.json();
       if (data.device) {
         _upsertWemoCacheDevice(data.device);
+        if (lastStatus?.wemo_devices) {
+          const sIdx = lastStatus.wemo_devices.findIndex(d => d.host === host);
+          if (sIdx !== -1) lastStatus.wemo_devices[sIdx] = { ...lastStatus.wemo_devices[sIdx], ...data.device };
+        }
+        _bumpStatusGen();
       }
-      if (activeTab === 'kasa') renderKasaTab();
-      else renderWemoTab();
+      if (activeTab === 'kasa') renderKasaTab(false);
+      else renderWemoTab(false);
     } else {
+      delete _wemoPendingState[host];
+      applyWemoOpt({ is_on: prev });
       const err = await res.json().catch(() => ({}));
       showToast(`Échec de commutation WeMo : ${err.detail || 'Erreur réseau'}`, 'err');
-      if (activeTab === 'kasa') renderKasaTab();
-      else renderWemoTab();
+      if (activeTab === 'kasa') renderKasaTab(false);
+      else renderWemoTab(false);
     }
   } catch (e) {
+    delete _wemoPendingState[host];
+    applyWemoOpt({ is_on: prev });
     console.warn('Failed to toggle WeMo device:', e);
     showToast(`Échec de commutation WeMo : ${e.message || e}`, 'err');
-    if (activeTab === 'kasa') renderKasaTab();
-    else renderWemoTab();
+    if (activeTab === 'kasa') renderKasaTab(false);
+    else renderWemoTab(false);
   }
 }
 
@@ -16713,10 +16987,105 @@ function _onAutomationFiredPush(data) {
 // ============================================================
 // APPLY STATUS
 // ============================================================
-function applyStatus(s) {
+function _mergeHistoryTail(prevHist, tail) {
+  if (!Array.isArray(prevHist) || !prevHist.length) {
+    return Array.isArray(tail) ? tail.slice() : [];
+  }
+  if (!Array.isArray(tail) || !tail.length) return prevHist;
+  const merged = prevHist.slice();
+  for (const pt of tail) {
+    if (!pt || pt.ts == null) continue;
+    const last = merged[merged.length - 1];
+    if (last && last.ts === pt.ts) {
+      merged[merged.length - 1] = pt;
+    } else if (!last || pt.ts > last.ts) {
+      merged.push(pt);
+    }
+  }
+  if (merged.length > 2000) {
+    return merged.slice(merged.length - 2000);
+  }
+  return merged;
+}
+
+function _applyPendingOverlays(s) {
+  const now = Date.now();
+  if (Array.isArray(s.locations)) {
+    for (const loc of s.locations) {
+      const lid = (loc.id || '').toLowerCase();
+      for (const sys of ['sinope', 'daikin']) {
+        const key = `${lid}:${sys}`;
+        const pend = _occPendingState[key];
+        if (pend && pend.until > now) {
+          if (sys === 'sinope') loc.sinope_occupancy_mode = pend.mode;
+          else loc.daikin_occupancy_mode = pend.mode;
+        } else if (pend) {
+          delete _occPendingState[key];
+        }
+      }
+    }
+  }
+  if (Array.isArray(s.daikin_devices)) {
+    for (const d of s.daikin_devices) {
+      const id = String(d.id);
+      const pend = _daikinPendingState[id];
+      if (pend && pend.until > now) {
+        Object.assign(d, pend.patch);
+      } else if (pend) {
+        delete _daikinPendingState[id];
+      }
+    }
+  }
+  if (Array.isArray(s.midea_devices)) {
+    for (const d of s.midea_devices) {
+      const id = String(d.device_id);
+      const pend = _mideaPendingState[id];
+      if (pend && pend.until > now) {
+        Object.assign(d, pend.patch);
+      } else if (pend) {
+        delete _mideaPendingState[id];
+      }
+    }
+  }
+  if (Array.isArray(s.sinope_devices)) {
+    for (const d of s.sinope_devices) {
+      const idStr = String(d.id || (d.device_sn || '').replace(/^sinope_/, ''));
+      const cPend = _sinopeCtrlPendingState[idStr];
+      if (cPend && cPend.until > now) {
+        Object.assign(d, cPend.patch);
+      } else if (cPend) {
+        delete _sinopeCtrlPendingState[idStr];
+      }
+    }
+  }
+  if (Array.isArray(s.kasa_devices)) {
+    for (const d of s.kasa_devices) {
+      const pend = _kasaPendingState[d.host];
+      if (pend && pend.until > now) Object.assign(d, pend.patch);
+      else if (pend) delete _kasaPendingState[d.host];
+    }
+  }
+  if (Array.isArray(s.wemo_devices)) {
+    for (const d of s.wemo_devices) {
+      const pend = _wemoPendingState[d.host];
+      if (pend && pend.until > now) Object.assign(d, pend.patch);
+      else if (pend) delete _wemoPendingState[d.host];
+    }
+  }
+  if (Array.isArray(s.myq_devices)) {
+    for (const d of s.myq_devices) {
+      const pend = _myqPendingState[String(d.id)];
+      if (pend && pend.until > now) Object.assign(d, pend.patch);
+      else if (pend) delete _myqPendingState[String(d.id)];
+    }
+  }
+}
+
+function applyStatus(s, opts = {}) {
   if (!s) return;
+  const forceDomSync = Boolean(opts && opts.forceDomSync);
   const srvTs = Number(s.server_ts || 0);
-  if (srvTs > 0) {
+  if (!forceDomSync && srvTs > 0) {
     if (_lastAppliedServerTs > 0 && srvTs < _lastAppliedServerTs) {
       return;
     }
@@ -16738,6 +17107,16 @@ function applyStatus(s) {
       }
     }
   }
+
+  if (s.history == null) {
+    const prevHist = lastStatus?.history || [];
+    s.history = Array.isArray(s.history_tail)
+      ? _mergeHistoryTail(prevHist, s.history_tail)
+      : prevHist;
+  }
+  _applyPendingOverlays(s);
+  _bumpStatusGen();
+
   const prevDeviceSn = activeJackeryDevice()?.device_sn;
   lastStatus = s;
   window._lastStatus = s.telemetry || null;
@@ -16766,7 +17145,9 @@ function applyStatus(s) {
     }
     energyDailyCache = null;
     if (activeTab === 'energy') fetchEnergyDaily();
-    fetchEodForecast();
+    if (activeTab === 'live' || activeTab === 'home' || activeTab === 'forecast') {
+      fetchEodForecast();
+    }
     window._cachedPacks = [];
     window._cachedPackDeviceSn = null;
     window._cachedPacksMainSoc = null;
@@ -16774,13 +17155,17 @@ function applyStatus(s) {
     window._cachedNoPacks = false;
     window._systemSoc = null;
     window._mainSoc = null;
-    renderBatteryPacks();
-    const acBtn = $('ac-charge-toggle');
-    if (acBtn) acBtn.hidden = true;
-    refreshAcChargeButton().catch(() => {});
-    const solBtn = $('solar-charge-toggle');
-    if (solBtn) solBtn.hidden = true;
-    refreshSolarChargeButton().catch(() => {});
+    if (activeTab === 'live' || forceDomSync) {
+      renderBatteryPacks();
+      const acBtn = $('ac-charge-toggle');
+      if (acBtn) acBtn.hidden = true;
+      refreshAcChargeButton().catch(() => {});
+      const solBtn = $('solar-charge-toggle');
+      if (solBtn) solBtn.hidden = true;
+      refreshSolarChargeButton().catch(() => {});
+    } else {
+      _dirtyLiveDom = true;
+    }
   }
 
   if (Array.isArray(s.battery_packs)) {
@@ -16837,220 +17222,218 @@ function applyStatus(s) {
     }
   }
 
-  // Offline banner on Live tab
-  const offlineBanner = $('device-offline-banner');
-  if (offlineBanner) {
-    if (isDeviceOffline && s.connection_status === 'connected') {
-      show(offlineBanner, true);
-      const titleEl = $('device-offline-title');
-      const detailEl = $('device-offline-detail');
-      const devName = s.device?.name || 'Batterie Jackery';
-      if (titleEl) titleEl.textContent = `${devName} — Wi-Fi déconnecté`;
-      if (detailEl) {
-        detailEl.textContent = offTs
-          ? `Dernière télémétrie reçue à ${new Date(offTs * 1000).toLocaleTimeString('fr-CA')} (${offAgo}). Les valeurs affichées ci-dessous reflètent le dernier état connu.`
-          : 'Cet appareil est actuellement hors ligne et n\'envoie plus de mises à jour. Les valeurs affichées ci-dessous reflètent le dernier état connu.';
+  // Telemetry + Live tab DOM updates (gated to activeTab === 'live')
+  const t = s.telemetry || {};
+  if (activeTab === 'live' || forceDomSync) {
+    _dirtyLiveDom = false;
+    const offlineBanner = $('device-offline-banner');
+    if (offlineBanner) {
+      if (isDeviceOffline && s.connection_status === 'connected') {
+        show(offlineBanner, true);
+        const titleEl = $('device-offline-title');
+        const detailEl = $('device-offline-detail');
+        const devName = s.device?.name || 'Batterie Jackery';
+        if (titleEl) titleEl.textContent = `${devName} — Wi-Fi déconnecté`;
+        if (detailEl) {
+          detailEl.textContent = offTs
+            ? `Dernière télémétrie reçue à ${_fmtTimeHMS.format(new Date(offTs * 1000))} (${offAgo}). Les valeurs affichées ci-dessous reflètent le dernier état connu.`
+            : 'Cet appareil est actuellement hors ligne et n\'envoie plus de mises à jour. Les valeurs affichées ci-dessous reflètent le dernier état connu.';
+        }
+      } else {
+        show(offlineBanner, false);
+      }
+    }
+
+    if (t.battery_percent != null) {
+      const headlineSoc = t.system_soc_pct != null
+        ? t.system_soc_pct
+        : t.battery_percent;
+      animateNumber($('battery-pct'), headlineSoc);
+      $('battery-bar-fill').style.width = `${Math.max(0, Math.min(100, headlineSoc))}%`;
+      const tempGroup = $('battery-temp-group');
+      if (tempGroup) tempGroup.hidden = t.system_soc_pct != null;
+      maybeRefitEodOnDrift(t.battery_percent);
+      renderBatteryPacks();
+    }
+
+    const inW   = Number(t.input_power_w  ?? 0);
+    const outW  = Number(t.output_power_w ?? 0);
+    const netW  = inW - outW;
+    const soc   = Number(t.system_soc_pct ?? t.battery_percent ?? 0);
+    const capacityWh = Number(t.capacity_wh ?? 5040);
+    const IDLE_W   = 25;
+    const ttFull  = Number(t.time_to_full_h    ?? 0);
+    const ttEmpty = Number(t.time_remaining_h  ?? 0);
+    let timeLabel;
+    if (Math.abs(netW) < IDLE_W) {
+      timeLabel = 'Au repos';
+    } else if (netW > 0) {
+      if (ttFull > 0) {
+        timeLabel = `${fmt(ttFull, 1)} h avant 100 %`;
+      } else {
+        const wh = ((100 - soc) / 100) * capacityWh;
+        const eta = wh / netW;
+        timeLabel = eta > 0 && isFinite(eta) ? `${fmt(eta, 1)} h avant 100 %` : 'En charge…';
       }
     } else {
-      show(offlineBanner, false);
+      if (ttEmpty > 0) {
+        timeLabel = `${fmt(ttEmpty, 1)} h d'autonomie`;
+      } else {
+        const wh = (soc / 100) * capacityWh;
+        const eta = wh / Math.abs(netW);
+        timeLabel = eta > 0 && isFinite(eta) ? `${fmt(eta, 1)} h d'autonomie` : 'En décharge…';
+      }
     }
-  }
+    $('battery-time').textContent = timeLabel;
+    if (t.battery_temp_c != null) $('battery-temp').textContent = formatTemp(t.battery_temp_c);
 
-  // Devices dropdown (cloud meta)
-  const devices = s.cloud?.devices || [];
-  const selectedId = s.cloud?.selected_device_id;
-  lastDevices = devices;
-  renderDevicePicker(devices, selectedId);
+    renderPowerFlow(t);
 
-  // Source badges
-  let srcLabel = s.source ? s.source.toUpperCase() : '—';
-  if (srcLabel === 'CLOUD') srcLabel = 'INFONUAGIQUE';
-  if (isDeviceOffline) {
-    srcLabel = `${srcLabel} · HORS LIGNE`;
-  }
-  if ($('source-badge'))   $('source-badge').textContent = srcLabel;
-  if ($('source-badge-2')) $('source-badge-2').textContent = srcLabel;
+    const batCard = $('battery-card');
+    if (batCard) {
+      const net = inW - outW;
+      batCard.classList.toggle('charging',    net >  25);
+      batCard.classList.toggle('discharging', net < -25);
+      batCard.classList.toggle('low',         (t.battery_percent ?? 100) <= 20);
+    }
 
-  // Telemetry
-  const t = s.telemetry || {};
-  if (t.battery_percent != null) {
-    const headlineSoc = t.system_soc_pct != null
-      ? t.system_soc_pct
-      : t.battery_percent;
-    animateNumber($('battery-pct'), headlineSoc);
-    $('battery-bar-fill').style.width = `${Math.max(0, Math.min(100, headlineSoc))}%`;
-    const tempGroup = $('battery-temp-group');
-    if (tempGroup) tempGroup.hidden = t.system_soc_pct != null;
-    maybeRefitEodOnDrift(t.battery_percent);
-    renderBatteryPacks();
-  }
+    if (s.energy?.today) {
+      $('today-out-kwh').textContent = fmtKwh(s.energy.today.output_wh);
+      $('today-in-kwh').textContent  = fmtKwh(s.energy.today.input_wh);
+      renderChargedSplit('today-charged-split', s.energy.today);
+      const divWh = s.energy.today.solar_charge_diverted_wh || 0;
+      const divRow = $('today-diverted-row');
+      const divEl = $('today-diverted-kwh');
+      if (divRow && divEl) {
+        if (divWh >= 50) {
+          divRow.hidden = false;
+          divEl.textContent = fmtKwh(divWh);
+        } else {
+          divRow.hidden = true;
+        }
+      }
+    }
+    if (s.energy) {
+      renderSavingsRow('today',
+        s.energy.today_savings,
+        s.energy.cost_plan?.currency || 'CAD');
+    }
 
-  const inW   = Number(t.input_power_w  ?? 0);
-  const outW  = Number(t.output_power_w ?? 0);
-  const netW  = inW - outW;
-  const soc   = Number(t.system_soc_pct ?? t.battery_percent ?? 0);
-  const capacityWh = Number(t.capacity_wh ?? 5040);
-  const IDLE_W   = 25;
-  const ttFull  = Number(t.time_to_full_h    ?? 0);
-  const ttEmpty = Number(t.time_remaining_h  ?? 0);
-  let timeLabel;
-  if (Math.abs(netW) < IDLE_W) {
-    timeLabel = 'Au repos';
-  } else if (netW > 0) {
-    if (ttFull > 0) {
-      timeLabel = `${fmt(ttFull, 1)} h avant 100 %`;
-    } else {
-      const wh = ((100 - soc) / 100) * capacityWh;
-      const eta = wh / netW;
-      timeLabel = eta > 0 && isFinite(eta) ? `${fmt(eta, 1)} h avant 100 %` : 'En charge…';
+    const now = Date.now();
+    for (const port of ['ac', 'dc', 'usb', 'car']) {
+      const v = t[`${port}_on`];
+      const sw = document.querySelector(`.switch[data-port="${port}"]`);
+      const lbl = $(`sw-${port}`);
+      if (!sw || !lbl) continue;
+      const pending = _pendingToggle[port];
+      if (pending && pending.until > now) {
+        if (v === pending.expected) {
+          delete _pendingToggle[port];
+          sw.classList.remove('pending');
+          sw.classList.toggle('on', v);
+          lbl.dataset.state = v ? 'ON' : 'OFF';
+          lbl.textContent = v ? 'MARCHE' : 'ARRÊT';
+        } else {
+          sw.classList.add('pending');
+          sw.classList.toggle('on', pending.expected);
+          lbl.dataset.state = pending.expected ? 'ON' : 'OFF';
+          lbl.textContent = pending.expected ? 'MARCHE' : 'ARRÊT';
+        }
+        continue;
+      }
+      if (pending) { delete _pendingToggle[port]; sw.classList.remove('pending'); }
+      if (v === true)       { sw.classList.add('on');    lbl.dataset.state = 'ON';  lbl.textContent = 'MARCHE'; }
+      else if (v === false) { sw.classList.remove('on'); lbl.dataset.state = 'OFF'; lbl.textContent = 'ARRÊT'; }
+      else                  { sw.classList.remove('on'); lbl.dataset.state = '';    lbl.textContent = '—'; }
+    }
+
+    const acSw = document.querySelector('.switch[data-port="ac"]');
+    const wd = s.inverter_watchdog;
+    if (acSw) {
+      if (wd && wd.error_message) {
+        acSw.classList.remove('wd-warn', 'wd-solar');
+        acSw.classList.add('wd-err');
+        acSw.title = `${translateControllerReason(wd.error_message)}\n\nCliquer sur CA pour effacer cette erreur.`;
+      } else if (wd && wd.consecutive_attempts > 0) {
+        acSw.classList.remove('wd-err', 'wd-solar');
+        acSw.classList.add('wd-warn');
+        acSw.title = `Relance de l'onduleur en cours : tentative ${wd.consecutive_attempts}/5 (commande envoyée toutes les 10 s).`;
+      } else if (wd && wd.solar_suspended) {
+        acSw.classList.remove('wd-err', 'wd-warn');
+        acSw.classList.add('wd-solar');
+        acSw.title = 'Rétablissement automatique CA en pause pendant la recharge solaire sans charge (0 W) afin d\'éviter la consommation à vide de l\'onduleur.';
+      } else {
+        acSw.classList.remove('wd-err', 'wd-warn', 'wd-solar');
+        acSw.title = 'État en lecture seule (l\'API infonuagique Jackery ne permet pas la commutation à distance)';
+      }
     }
   } else {
-    if (ttEmpty > 0) {
-      timeLabel = `${fmt(ttEmpty, 1)} h d'autonomie`;
-    } else {
-      const wh = (soc / 100) * capacityWh;
-      const eta = wh / Math.abs(netW);
-      timeLabel = eta > 0 && isFinite(eta) ? `${fmt(eta, 1)} h d'autonomie` : 'En décharge…';
-    }
-  }
-  $('battery-time').textContent = timeLabel;
-  if (t.battery_temp_c != null) $('battery-temp').textContent = formatTemp(t.battery_temp_c);
-
-  renderPowerFlow(t);
-
-  const batCard = $('battery-card');
-  if (batCard) {
-    const net = inW - outW;
-    batCard.classList.toggle('charging',    net >  25);
-    batCard.classList.toggle('discharging', net < -25);
-    batCard.classList.toggle('low',         (t.battery_percent ?? 100) <= 20);
+    _dirtyLiveDom = true;
   }
 
-  // Today KPIs from energy aggregator
-  if (s.energy?.today) {
-    $('today-out-kwh').textContent = fmtKwh(s.energy.today.output_wh);
-    $('today-in-kwh').textContent  = fmtKwh(s.energy.today.input_wh);
-    renderChargedSplit('today-charged-split', s.energy.today);
-    const divWh = s.energy.today.solar_charge_diverted_wh || 0;
-    const divRow = $('today-diverted-row');
-    const divEl = $('today-diverted-kwh');
-    if (divRow && divEl) {
-      if (divWh >= 50) {
-        divRow.hidden = false;
-        divEl.textContent = fmtKwh(divWh);
-      } else {
-        divRow.hidden = true;
-      }
-    }
-  }
-  if (s.energy) {
-    renderSavingsRow('today',
-      s.energy.today_savings,
-      s.energy.cost_plan?.currency || 'CAD');
-  }
-
-  // Output port status indicators (read-only telemetry)
-  const now = Date.now();
-  for (const port of ['ac', 'dc', 'usb', 'car']) {
-    const v = t[`${port}_on`];
-    const sw = document.querySelector(`.switch[data-port="${port}"]`);
-    const lbl = $(`sw-${port}`);
-    if (!sw || !lbl) continue;
-    const pending = _pendingToggle[port];
-    if (pending && pending.until > now) {
-      if (v === pending.expected) {
-        delete _pendingToggle[port];
-        sw.classList.remove('pending');
-        sw.classList.toggle('on', v);
-        lbl.dataset.state = v ? 'ON' : 'OFF';
-        lbl.textContent = v ? 'MARCHE' : 'ARRÊT';
-      } else {
-        sw.classList.add('pending');
-        sw.classList.toggle('on', pending.expected);
-        lbl.dataset.state = pending.expected ? 'ON' : 'OFF';
-        lbl.textContent = pending.expected ? 'MARCHE' : 'ARRÊT';
-      }
-      continue;
-    }
-    if (pending) { delete _pendingToggle[port]; sw.classList.remove('pending'); }
-    if (v === true)       { sw.classList.add('on');    lbl.dataset.state = 'ON';  lbl.textContent = 'MARCHE'; }
-    else if (v === false) { sw.classList.remove('on'); lbl.dataset.state = 'OFF'; lbl.textContent = 'ARRÊT'; }
-    else                  { sw.classList.remove('on'); lbl.dataset.state = '';    lbl.textContent = '—'; }
-  }
-
-  // Inverter recovery watchdog decoration on the AC tile
-  const acSw = document.querySelector('.switch[data-port="ac"]');
-  const wd = s.inverter_watchdog;
-  if (acSw) {
-    if (wd && wd.error_message) {
-      acSw.classList.remove('wd-warn', 'wd-solar');
-      acSw.classList.add('wd-err');
-      acSw.title = `${translateControllerReason(wd.error_message)}\n\nCliquer sur CA pour effacer cette erreur.`;
-    } else if (wd && wd.consecutive_attempts > 0) {
-      acSw.classList.remove('wd-err', 'wd-solar');
-      acSw.classList.add('wd-warn');
-      acSw.title = `Relance de l'onduleur en cours : tentative ${wd.consecutive_attempts}/5 (commande envoyée toutes les 10 s).`;
-    } else if (wd && wd.solar_suspended) {
-      acSw.classList.remove('wd-err', 'wd-warn');
-      acSw.classList.add('wd-solar');
-      acSw.title = 'Rétablissement automatique CA en pause pendant la recharge solaire sans charge (0 W) afin d\'éviter la consommation à vide de l\'onduleur.';
-    } else {
-      acSw.classList.remove('wd-err', 'wd-warn', 'wd-solar');
-      acSw.title = 'État en lecture seule (l\'API infonuagique Jackery ne permet pas la commutation à distance)';
-    }
-  }
-
-  // Device tab
+  // Device tab (gated to activeTab === 'device')
   const dev = s.device || {};
-  $('dev-name').textContent  = dev.name  || '—';
-  $('dev-model').textContent = dev.model_code != null ? `modèle ${dev.model_code}` : '—';
-  $('dev-sn').textContent    = dev.device_sn || '—';
-  if ($('dev-wifi-status')) {
-    if (isDeviceOffline) {
-      const offDetail = offTs ? `depuis ${new Date(offTs * 1000).toLocaleTimeString('fr-CA')} (${offAgo})` : '';
-      $('dev-wifi-status').innerHTML = `<span style="color:#fbbf24">● Déconnecté / Hors ligne ${offDetail}</span>`;
-    } else {
-      $('dev-wifi-status').innerHTML = '<span style="color:var(--accent)">● Connecté (en ligne)</span>';
-    }
-  }
-  $('src-cloud').textContent = describeSrc(s.cloud);
   _lastCloudMeta = s.cloud || null;
   renderPausePill();
-  const trueUpdateTs = s.telemetry?.device_last_update_ts || s.last_update_ts;
-  if (trueUpdateTs) {
-    const updAgo = fmtDurationAgo(Math.max(0, Date.now() / 1000 - trueUpdateTs));
-    $('dev-updated').textContent = `${new Date(trueUpdateTs * 1000).toLocaleString('fr-CA')}${updAgo ? ` (${updAgo})` : ''}`;
+  if (activeTab === 'device' || forceDomSync) {
+    _dirtyDeviceDom = false;
+    $('dev-name').textContent  = dev.name  || '—';
+    $('dev-model').textContent = dev.model_code != null ? `modèle ${dev.model_code}` : '—';
+    $('dev-sn').textContent    = dev.device_sn || '—';
+    if ($('dev-wifi-status')) {
+      if (isDeviceOffline) {
+        const offDetail = offTs ? `depuis ${_fmtTimeHMS.format(new Date(offTs * 1000))} (${offAgo})` : '';
+        $('dev-wifi-status').innerHTML = `<span style="color:#fbbf24">● Déconnecté / Hors ligne ${offDetail}</span>`;
+      } else {
+        $('dev-wifi-status').innerHTML = '<span style="color:var(--accent)">● Connecté (en ligne)</span>';
+      }
+    }
+    $('src-cloud').textContent = describeSrc(s.cloud);
+    const trueUpdateTs = s.telemetry?.device_last_update_ts || s.last_update_ts;
+    if (trueUpdateTs) {
+      const updAgo = fmtDurationAgo(Math.max(0, Date.now() / 1000 - trueUpdateTs));
+      $('dev-updated').textContent = `${new Date(trueUpdateTs * 1000).toLocaleString('fr-CA')}${updAgo ? ` (${updAgo})` : ''}`;
+    } else {
+      $('dev-updated').textContent = '—';
+    }
+
+    const devModelCode = dev.model_code;
+    const devOverrides = devModelCode != null ? MODEL_FEATURE_OVERRIDES[devModelCode] : null;
+    const upsSupported = !devOverrides || devOverrides.ups_mode !== false;
+    const sfcSupported = !devOverrides || devOverrides.super_charge !== false;
+    const upsParts = [
+      (upsSupported && t.ups_on) && 'ASI (UPS)',
+      (sfcSupported && t.super_charge_on) && 'Recharge rapide',
+    ].filter(Boolean);
+    $('dev-ups').textContent = upsParts.length ? upsParts.join(' + ')
+      : ((upsSupported && t.ups_on === false) || (sfcSupported && t.super_charge_on === false)) ? 'Désactivé' : '—';
+    $('dev-err').textContent = t.error_code != null ? String(t.error_code) : '—';
+
+    if (t) {
+      const sets = t.settings || {
+        battery_saving: t.battery_saving,
+        charge_speed: t.charge_speed,
+        super_charge: t.super_charge,
+        energy_saving: t.energy_saving,
+        screen_timeout: t.screen_timeout,
+        auto_shutdown: t.auto_shutdown,
+        light_mode: t.light_mode,
+        ups_mode: t.ups_on,
+      };
+      renderHardwareSettings(sets, dev.device_sn);
+    }
   } else {
-    $('dev-updated').textContent = '—';
+    _dirtyDeviceDom = true;
   }
 
-  const devModelCode = dev.model_code;
-  const devOverrides = devModelCode != null ? MODEL_FEATURE_OVERRIDES[devModelCode] : null;
-  const upsSupported = !devOverrides || devOverrides.ups_mode !== false;
-  const sfcSupported = !devOverrides || devOverrides.super_charge !== false;
-  const upsParts = [
-    (upsSupported && t.ups_on) && 'ASI (UPS)',
-    (sfcSupported && t.super_charge_on) && 'Recharge rapide',
-  ].filter(Boolean);
-  $('dev-ups').textContent = upsParts.length ? upsParts.join(' + ')
-    : ((upsSupported && t.ups_on === false) || (sfcSupported && t.super_charge_on === false)) ? 'Désactivé' : '—';
-  $('dev-err').textContent = t.error_code != null ? String(t.error_code) : '—';
-
-  if (t) {
-    const sets = t.settings || {
-      battery_saving: t.battery_saving,
-      charge_speed: t.charge_speed,
-      super_charge: t.super_charge,
-      energy_saving: t.energy_saving,
-      screen_timeout: t.screen_timeout,
-      auto_shutdown: t.auto_shutdown,
-      light_mode: t.light_mode,
-      ups_mode: t.ups_on,
-    };
-    renderHardwareSettings(sets, dev.device_sn);
+  if (s.energy) {
+    if (activeTab === 'energy' || forceDomSync) {
+      _dirtyEnergyDom = false;
+      renderEnergyKpis(s.energy);
+    } else {
+      _dirtyEnergyDom = true;
+    }
   }
-
-  if (s.energy) renderEnergyKpis(s.energy);
 
   if (s.sinope_devices) {
     lastSinopeDevices = s.sinope_devices;
@@ -17064,62 +17447,65 @@ function applyStatus(s) {
     const isSinopeInteracting = Object.keys(_sinopePendingSetpoints).length > 0 ||
       Object.values(_sinopeInFlight).some(Boolean) ||
       (Date.now() - _lastSinopeInteractionTs < 5000);
-    if (activeTab === 'sinope' && !isSinopeInteracting) renderSinopeTab();
+    if (activeTab === 'sinope' && !isSinopeInteracting) renderSinopeTab(false);
   }
 
   if (s.daikin_devices) {
     lastDaikinDevices = s.daikin_devices;
     saveStoredCache('daikin_devices', s.daikin_devices);
-    if (activeTab === 'daikin') renderDaikinTab();
+    if (activeTab === 'daikin') renderDaikinTab(false);
   }
 
   if (s.hilo_meters || s.hilo_devices || s.hilo_challenges) {
     if (s.hilo_meters) { lastHiloMeters = s.hilo_meters; saveStoredCache('hilo_meters', s.hilo_meters); }
     if (s.hilo_devices) { lastHiloDevices = s.hilo_devices; saveStoredCache('hilo_devices', s.hilo_devices); }
     if (s.hilo_challenges) { lastHiloChallenges = s.hilo_challenges; saveStoredCache('hilo_challenges', s.hilo_challenges); }
-    if (activeTab === 'hilo') renderHiloTab();
+    if (activeTab === 'hilo') renderHiloTab(false);
   }
 
   if (s.thinq_devices) {
     lastThinqDevices = s.thinq_devices;
     saveStoredCache('thinq_devices', s.thinq_devices);
-    if (activeTab === 'thinq') renderThinqTab();
+    if (activeTab === 'thinq') renderThinqTab(false);
   }
 
   if (s.midea_devices) {
     lastMideaDevices = s.midea_devices;
     saveStoredCache('midea_devices', s.midea_devices);
-    if (activeTab === 'midea') renderMideaTab();
+    if (activeTab === 'midea') renderMideaTab(false);
   }
 
   if (s.tesla_devices) {
     lastTeslaDevices = s.tesla_devices;
     saveStoredCache('tesla_devices', s.tesla_devices);
-    if (activeTab === 'tesla') renderTeslaTab();
+    if (activeTab === 'tesla') renderTeslaTab(false);
   }
 
+  let kasaChanged = false;
   if (s.kasa_devices) {
     lastKasaDevices = s.kasa_devices;
     saveStoredCache('kasa_devices', s.kasa_devices);
-    if (activeTab === 'kasa') renderKasaTab();
+    kasaChanged = true;
   }
-
   if (s.wemo_devices) {
     lastWemoDevices = s.wemo_devices;
     saveStoredCache('wemo_devices', s.wemo_devices);
-    if (activeTab === 'kasa') renderKasaTab();
-    else if (activeTab === 'wemo') renderWemoTab();
+    kasaChanged = true;
   }
-
   if (s.myq_devices) {
     lastMyqDevices = s.myq_devices;
     saveStoredCache('myq_devices', s.myq_devices);
-    if (activeTab === 'kasa') renderKasaTab();
+    kasaChanged = true;
+  }
+  if (kasaChanged) {
+    if (activeTab === 'kasa') renderKasaTab(false);
+    else if (activeTab === 'wemo' && s.wemo_devices) renderWemoTab(false);
   }
 
   if (s.airthings_devices) {
     lastAirthingsDevices = s.airthings_devices;
-    if (activeTab === 'airthings' && typeof renderAirthingsTab === 'function') renderAirthingsTab();
+    saveStoredCache('airthings_devices', s.airthings_devices);
+    if (activeTab === 'airthings' && typeof renderAirthingsTab === 'function') renderAirthingsTab(false);
   }
 
   if (activeTab === 'live') {
@@ -17243,11 +17629,12 @@ function makeKasaPlugToggle({ buttonId, stateId, controllerName,
     }
   });
 
+  _livePlugToggleRefreshers.push(() => refresh().catch(() => {}));
   setInterval(() => {
-    if (typeof document !== 'undefined' && document.hidden) return;
+    if ((typeof document !== 'undefined' && document.hidden) || activeTab !== 'live') return;
     refresh().catch(() => {});
   }, 30_000);
-  refresh().catch(() => {});
+  if (activeTab === 'live') refresh().catch(() => {});
 
   return { refresh };
 }
@@ -17454,8 +17841,10 @@ document.querySelectorAll('.range-btn').forEach((btn) => {
 });
 
 const _energyHistoryCacheByRange = {};
+let _energyHistorySeq = 0;
 
 async function fetchEnergyHistory(force = false) {
+  const seq = ++_energyHistorySeq;
   try {
     const histSn = activeJackeryDevice()?.device_sn;
     const hours = energyRangeHours || 24;
@@ -17475,10 +17864,12 @@ async function fetchEnergyHistory(force = false) {
 
     const r = await fetch(`/api/energy/history?hours=${hours}`
       + (histSn ? `&device_sn=${encodeURIComponent(histSn)}` : ''));
+    if (seq !== _energyHistorySeq) return;
     if (histSn && activeJackeryDevice()?.device_sn
         && histSn !== activeJackeryDevice().device_sn) return;
     if (!r.ok) return;
     const j = await r.json();
+    if (seq !== _energyHistorySeq) return;
     _energyHistoryCacheByRange[cacheKey] = { ts: Date.now(), data: j };
     energyHistoryCache = j;
     drawEnergyChart(j);
@@ -17731,8 +18122,15 @@ $('energy-daily-export')?.addEventListener('click', () => {
 function setCanvasSize(canvas) {
   const dpr = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
-  canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-  canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+  const tw = Math.max(1, Math.floor(rect.width * dpr));
+  const th = Math.max(1, Math.floor(rect.height * dpr));
+  if (canvas.width !== tw || canvas.height !== th) {
+    canvas.width = tw;
+    canvas.height = th;
+  }
+  canvas._hoverBaseImg = null;
+  canvas._lastHoverIdx = -1;
+  canvas._hoverRect = rect;
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   return { ctx, w: rect.width, h: rect.height };
@@ -17918,11 +18316,17 @@ function chartTooltip(target) {
   const el = _ensureTooltip();
   if (!target) { el.hidden = true; return; }
   el.hidden = false;
-  el.innerHTML = target.html;
-  const left = Math.min(window.innerWidth - el.offsetWidth - 8, target.x + 12);
-  const top  = Math.max(8, target.y - el.offsetHeight - 12);
-  el.style.left = left + 'px';
-  el.style.top  = top + 'px';
+  if (el._lastHtml !== target.html) {
+    el.innerHTML = target.html;
+    el._lastHtml = target.html;
+    el._cachedW = el.offsetWidth || 180;
+    el._cachedH = el.offsetHeight || 90;
+  }
+  const tw = el._cachedW || 180;
+  const th = el._cachedH || 90;
+  const left = Math.max(8, Math.min(window.innerWidth - tw - 8, target.x + 12));
+  const top  = Math.max(8, target.y - th - 12);
+  el.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
 }
 
 let liveChartHours = parseInt(localStorage.getItem('live_chart_hours') || '24', 10);
@@ -17954,8 +18358,9 @@ function drawLiveChart(s) {
   }
   const lastTs = rawHist[rawHist.length - 1].ts || Math.floor(Date.now() / 1000);
   const cutoff = lastTs - liveChartHours * 3600;
-  let hist = rawHist.filter(p => (p.ts || 0) >= cutoff);
-  if (!hist.length) hist = rawHist;
+  let filteredHist = rawHist.filter(p => (p.ts || 0) >= cutoff);
+  if (!filteredHist.length) filteredHist = rawHist;
+  const hist = _downsamplePoints(filteredHist, 600);
   const out = hist.map(p => p.output_power_w);
   const inp = hist.map(p => p.input_power_w);
   const bat = hist.map(p => p.battery_percent);
@@ -17994,10 +18399,9 @@ function drawLiveChart(s) {
     const fmtMs = (ms) => {
       const d = new Date(ms * 1000);
       if (spanH > 24) {
-        return d.toLocaleDateString('fr-CA', { month: 'numeric', day: 'numeric' }) + ' ' +
-               d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+        return _fmtDateNumericMD.format(d) + ' ' + _fmtTimeHM.format(d);
       }
-      return d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+      return _fmtTimeHM.format(d);
     };
     ctx.fillStyle = '#6b7280';
     ctx.textAlign = 'center';
@@ -18028,9 +18432,7 @@ function drawLiveChart(s) {
   _attachChartHover(canvas, hist, (i) => {
     const p = hist[i];
     const d = p.ts ? new Date(p.ts * 1000) : null;
-    const ts = d
-      ? (d.toLocaleDateString('fr-CA', { month: 'short', day: 'numeric' }) + ' ' + d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' }))
-      : '';
+    const ts = d ? (_fmtDateShortMD.format(d) + ' ' + _fmtTimeHM.format(d)) : '';
     return `<div class="cht-ts">${ts}</div>
             <div class="cht-row"><i style="background:${SERIES_COLORS.output}"></i> Sortie <b>${fmt(p.output_power_w)}</b> W</div>
             <div class="cht-row"><i style="background:${SERIES_COLORS.input}"></i> Entrée <b>${fmt(p.input_power_w)}</b> W</div>
@@ -18053,8 +18455,9 @@ function drawLiveTempChart(s) {
   }
   const lastTs = rawHist[rawHist.length - 1].ts || Math.floor(Date.now() / 1000);
   const cutoff = lastTs - liveChartHours * 3600;
-  let hist = rawHist.filter(p => (p.ts || 0) >= cutoff);
-  if (!hist.length) hist = rawHist;
+  let filteredHist = rawHist.filter(p => (p.ts || 0) >= cutoff);
+  if (!filteredHist.length) filteredHist = rawHist;
+  const hist = _downsamplePoints(filteredHist, 600);
 
   const isF = getTempUnit() === 'F';
   const cToDisplay = (c) => (c == null ? null : (isF ? (c * 9 / 5 + 32) : c));
@@ -18117,10 +18520,9 @@ function drawLiveTempChart(s) {
     const fmtMs = (ms) => {
       const d = new Date(ms * 1000);
       if (spanH > 24) {
-        return d.toLocaleDateString('fr-CA', { month: 'numeric', day: 'numeric' }) + ' ' +
-               d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+        return _fmtDateNumericMD.format(d) + ' ' + _fmtTimeHM.format(d);
       }
-      return d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+      return _fmtTimeHM.format(d);
     };
     ctx.fillStyle = '#6b7280';
     ctx.textAlign = 'center';
@@ -18141,9 +18543,7 @@ function drawLiveTempChart(s) {
   _attachChartHover(canvas, hist, (i) => {
     const p = hist[i];
     const d = p.ts ? new Date(p.ts * 1000) : null;
-    const ts = d
-      ? (d.toLocaleDateString('fr-CA', { month: 'short', day: 'numeric' }) + ' ' + d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' }))
-      : '';
+    const ts = d ? (_fmtDateShortMD.format(d) + ' ' + _fmtTimeHM.format(d)) : '';
     const tempVal = p.battery_temp_c != null ? formatTemp(p.battery_temp_c, 1) : '—';
     return `<div class="cht-ts">${ts}</div>
             <div class="cht-row"><i style="background:${SERIES_COLORS.temp}"></i> Temp. batterie <b>${tempVal}</b></div>`;
@@ -18154,20 +18554,55 @@ function _attachChartHover(canvas, hist, htmlFn, geomFn) {
   canvas._chartData = hist;
   canvas._chartHtml = htmlFn;
   canvas._chartGeom = geomFn();
+  canvas._hoverBaseImg = null;
+  canvas._lastHoverIdx = -1;
   if (canvas._hoverBound) return;
   canvas._hoverBound = true;
   canvas.style.cursor = 'crosshair';
-  const onMove = (e) => {
+  let hoverRafId = 0;
+  let lastEv = null;
+
+  const ensureBaseImg = (ctx) => {
+    if (canvas._hoverBaseImg && canvas._hoverBaseW === canvas.width && canvas._hoverBaseH === canvas.height) {
+      return canvas._hoverBaseImg;
+    }
+    try {
+      canvas._hoverBaseImg = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      canvas._hoverBaseW = canvas.width;
+      canvas._hoverBaseH = canvas.height;
+    } catch (_) {
+      canvas._hoverBaseImg = null;
+    }
+    return canvas._hoverBaseImg;
+  };
+
+  const restoreBase = (ctx) => {
+    if (canvas._hoverBaseImg && canvas._hoverBaseW === canvas.width && canvas._hoverBaseH === canvas.height) {
+      ctx.putImageData(canvas._hoverBaseImg, 0, 0);
+      return true;
+    }
+    if (canvas._redraw) canvas._redraw();
+    return false;
+  };
+
+  const processHover = () => {
+    hoverRafId = 0;
+    const e = lastEv;
+    if (!e) return;
     const data = canvas._chartData;
     const geom = canvas._chartGeom;
     const html = canvas._chartHtml;
     if (!data?.length || !geom || !html) return;
-    const rect = canvas.getBoundingClientRect();
+    const rect = canvas._hoverRect || canvas.getBoundingClientRect();
+    canvas._hoverRect = rect;
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     if (x < geom.padL || x > geom.w - geom.padR || y < geom.padT || y > geom.baseY) {
       chartTooltip(null);
-      if (canvas._redraw) canvas._redraw();
+      if (canvas._lastHoverIdx !== -1) {
+        canvas._lastHoverIdx = -1;
+        restoreBase(canvas.getContext('2d'));
+      }
       return;
     }
     let idx;
@@ -18177,25 +18612,54 @@ function _attachChartHover(canvas, hist, htmlFn, geomFn) {
       const t = (x - geom.padL) / (geom.w - geom.padL - geom.padR);
       idx = Math.max(0, Math.min(data.length - 1, Math.round(t * (data.length - 1))));
     }
-    if (canvas._redraw) canvas._redraw();
-    const ctx = canvas.getContext('2d');
-    if (geom.drawHover) {
-      geom.drawHover(ctx, idx, geom);
-    } else {
-      const xPos = geom.xs(idx);
-      ctx.strokeStyle = 'rgba(255,255,255,.18)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(xPos, geom.padT); ctx.lineTo(xPos, geom.baseY); ctx.stroke();
+    if (idx !== canvas._lastHoverIdx) {
+      const ctx = canvas.getContext('2d');
+      if (canvas._hoverBaseImg) {
+        ctx.putImageData(canvas._hoverBaseImg, 0, 0);
+      } else {
+        ensureBaseImg(ctx);
+      }
+      canvas._lastHoverIdx = idx;
+      if (geom.drawHover) {
+        geom.drawHover(ctx, idx, geom);
+      } else {
+        const xPos = geom.xs(idx);
+        ctx.strokeStyle = 'rgba(255,255,255,.18)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(xPos, geom.padT); ctx.lineTo(xPos, geom.baseY); ctx.stroke();
+      }
+      canvas._lastHoverHtml = html(idx, e);
     }
-    chartTooltip({ x: e.clientX, y: e.clientY, html: html(idx, e) });
+    if (canvas._lastHoverHtml != null) {
+      chartTooltip({ x: e.clientX, y: e.clientY, html: canvas._lastHoverHtml });
+    }
+  };
+
+  const onEnter = () => {
+    canvas._hoverRect = canvas.getBoundingClientRect();
+  };
+  const onMove = (e) => {
+    lastEv = e;
+    if (!hoverRafId) {
+      hoverRafId = requestAnimationFrame(processHover);
+    }
   };
   const onLeave = () => {
+    lastEv = null;
+    if (hoverRafId) { cancelAnimationFrame(hoverRafId); hoverRafId = 0; }
     chartTooltip(null);
-    if (canvas._redraw) canvas._redraw();
+    if (canvas._lastHoverIdx !== -1) {
+      canvas._lastHoverIdx = -1;
+      restoreBase(canvas.getContext('2d'));
+    }
   };
+  const invalidateRect = () => { canvas._hoverRect = null; };
+  canvas.addEventListener('mouseenter', onEnter);
   canvas.addEventListener('mousemove', onMove);
   canvas.addEventListener('mouseleave', onLeave);
+  window.addEventListener('scroll', invalidateRect, { passive: true });
+  window.addEventListener('resize', invalidateRect, { passive: true });
 }
 
 function timeToX(t, hist, padL, totalW, bucket_s) {
@@ -18288,7 +18752,7 @@ function getRoundTicks(tMin, tMax) {
     while (cur.getTime() / 1000 < tMin) cur.setDate(cur.getDate() + 1);
     while (cur.getTime() / 1000 <= tMax && ticks.length < 50) {
       const ts = Math.floor(cur.getTime() / 1000);
-      const label = cur.toLocaleDateString('fr-CA', { month: 'short', day: 'numeric' });
+      const label = _fmtDateShortMD.format(cur);
       ticks.push({ ts, label });
       cur.setDate(cur.getDate() + 1);
     }
@@ -18300,7 +18764,7 @@ function getRoundTicks(tMin, tMax) {
     while (cur.getTime() / 1000 < tMin) cur.setDate(cur.getDate() + 5);
     while (cur.getTime() / 1000 <= tMax && ticks.length < 50) {
       const ts = Math.floor(cur.getTime() / 1000);
-      const label = cur.toLocaleDateString('fr-CA', { month: 'short', day: 'numeric' });
+      const label = _fmtDateShortMD.format(cur);
       ticks.push({ ts, label });
       cur.setDate(cur.getDate() + 5);
     }
@@ -18313,7 +18777,7 @@ function getRoundTicks(tMin, tMax) {
     }
     while (cur.getTime() / 1000 <= tMax && ticks.length < 50) {
       const ts = Math.floor(cur.getTime() / 1000);
-      const label = cur.toLocaleDateString('fr-CA', { month: 'short', day: 'numeric' });
+      const label = _fmtDateShortMD.format(cur);
       ticks.push({ ts, label });
       if (cur.getDate() === 1) cur.setDate(15);
       else { cur.setDate(1); cur.setMonth(cur.getMonth() + 1); }
@@ -18420,7 +18884,7 @@ function drawEnergyChart(j) {
   ctx.textAlign = 'start';
 
   if (validTicks.length === 0 && hist.length >= 2) {
-    const fmtTs = (ts) => new Date(ts * 1000).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+    const fmtTs = (ts) => _fmtTimeHM.format(new Date(ts * 1000));
     ctx.fillStyle = '#6b7280';
     ctx.font = '11px Inter';
     ctx.textAlign = 'left';
@@ -18648,7 +19112,7 @@ function drawEnergyTempChart(j) {
   ctx.textAlign = 'start';
 
   if (validTicks.length === 0 && hist.length >= 2) {
-    const fmtTs = (ts) => new Date(ts * 1000).toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+    const fmtTs = (ts) => _fmtTimeHM.format(new Date(ts * 1000));
     ctx.fillStyle = '#6b7280';
     ctx.font = '11px Inter';
     ctx.textAlign = 'left';
@@ -21371,12 +21835,10 @@ function initHeroSortable() {
     requestWakeLock();
   }
 
-  const ok = await checkAuth();
+  _initGlobalLocationState();
   connectWs();
   initHeroSortable();
 
-  fetchEnergyHistory();
-  fetchEnergyAllDevices();
   initCostTab();
   initSinopeTab();
   initSinopeSettings();
@@ -21396,23 +21858,39 @@ function initHeroSortable() {
   if (typeof initAirthingsTab === 'function') initAirthingsTab();
   if (typeof initAirthingsSettings === 'function') initAirthingsSettings();
 
-  // Preload Airthings devices so Home & Climate summaries are populated immediately
-  fetch('/api/airthings/devices')
-    .then(r => r.ok ? r.json() : null)
-    .then(j => {
-      if (j && Array.isArray(j.devices)) {
-        lastAirthingsDevices = j.devices;
-        if (activeTab === 'home' && typeof renderHomeOverviewTab === 'function') renderHomeOverviewTab(false);
-        else if (activeTab === 'airthings' && typeof renderAirthingsTab === 'function') renderAirthingsTab(false);
+  switchTab(_initialTab(), { fromHash: true });
+
+  checkAuth().then((ok) => {
+    if (!ok) return;
+    setTimeout(() => {
+      if (!document.hidden && (activeTab === 'live' || activeTab === 'home' || activeTab === 'forecast')) {
+        fetchEodForecast();
       }
-    })
-    .catch(() => {});
+      if (!document.hidden && (activeTab === 'live' || activeTab === 'device')) {
+        fetchBatteryPacks();
+      }
+    }, 800);
+  }).catch(() => {});
 
-  if (ok) fetchEodForecast();
+  if (!lastAirthingsDevices.length) {
+    setTimeout(() => {
+      if (lastAirthingsDevices.length) return;
+      fetch('/api/airthings/devices')
+        .then(r => r.ok ? r.json() : null)
+        .then(j => {
+          if (j && Array.isArray(j.devices)) {
+            lastAirthingsDevices = j.devices;
+            saveStoredCache('airthings_devices', j.devices);
+            if (activeTab === 'home' && typeof renderHomeOverviewTab === 'function') renderHomeOverviewTab(false);
+            else if (activeTab === 'airthings' && typeof renderAirthingsTab === 'function') renderAirthingsTab(false);
+          }
+        })
+        .catch(() => {});
+    }, 1200);
+  }
+
   setInterval(() => { if (!document.hidden) fetchEodForecast(); }, 30 * 60_000);
-
-  if (ok) fetchBatteryPacks();
-  setInterval(() => { if (!document.hidden) fetchBatteryPacks(); }, 30_000);
+  setInterval(() => { if (!document.hidden && (activeTab === 'live' || activeTab === 'device')) fetchBatteryPacks(); }, 30_000);
 
   let _statusPollInFlight = false;
   async function pollStatus(force = false) {
@@ -21440,10 +21918,10 @@ function initHeroSortable() {
   }
   _triggerImmediateStatusPoll = pollStatus;
   beginInstantSnapWindow(1500);
-  pollStatus(true);
+  setTimeout(() => { if (!lastStatus) pollStatus(true); }, 1800);
   setInterval(() => pollStatus(false), 2000);
 
-  setInterval(() => { if (!document.hidden) fetchEnergyHistory(); }, 30000);
+  setInterval(() => { if (!document.hidden && activeTab === 'energy') fetchEnergyHistory(); }, 30000);
   setInterval(() => { if (!document.hidden && activeTab === 'cost') loadCostTab(); }, 30_000);
   setInterval(() => { if (!document.hidden && activeTab === 'forecast') fetchForecast(); }, 5 * 60_000);
 
@@ -21461,12 +21939,8 @@ async function loadBackupAll() {
   await loadBackupCreds();
   loadBackupStatus();
   loadBackupSchedule();
-  if (!_backupHasCreds && _backupTransport() === 'smb') {
-    runBackupDiscovery({ force: false });
-  } else {
-    const panel = $('backup-discover-panel');
-    if (panel) panel.hidden = true;
-  }
+  const panel = $('backup-discover-panel');
+  if (panel) panel.hidden = true;
 }
 
 let _backupHasCreds = false;
@@ -22215,11 +22689,8 @@ async function _doRestore(snapDir, btn) {
 // Home Overview Tab, Unified Climate Tab, and Unified Schedules Tab
 // ========================================================================
 
-function setGlobalLocation(loc) {
-  const norm = (loc || 'all').toLowerCase();
+function _syncLocationVarsAndPills(norm) {
   _globalLocation = norm;
-
-  // Sync all per-tab location variables
   _sinopeSelectedLocation = norm;
   _daikinSelectedLocation = norm;
   _hiloSelectedLocation = norm;
@@ -22229,6 +22700,24 @@ function setGlobalLocation(loc) {
   if (typeof _teslaLocFilter !== 'undefined') _teslaLocFilter = norm;
   if (typeof _kasaLocFilter !== 'undefined') _kasaLocFilter = norm;
   if (typeof _wemoLocFilter !== 'undefined') _wemoLocFilter = norm;
+
+  document.querySelectorAll('.global-loc-pill').forEach(btn => {
+    btn.classList.toggle('on', (btn.dataset.globalLoc || 'all') === norm);
+  });
+  document.querySelectorAll('.sinope-loc-pill, .protection-loc-pill, .daikin-loc-pill, .airthings-loc-pill, .hilo-loc-pill, .thinq-loc-pill, .midea-loc-pill, .tesla-loc-pill, #kasa-loc-pills .kasa-loc-pill, #wemo-loc-pills .wemo-loc-pill').forEach(p => {
+    p.classList.toggle('on', (p.dataset.loc || 'all') === norm);
+  });
+}
+
+function _initGlobalLocationState() {
+  let saved = 'all';
+  try { saved = localStorage.getItem('vigie_global_location') || 'all'; } catch (_) {}
+  _syncLocationVarsAndPills(saved.toLowerCase());
+}
+
+function setGlobalLocation(loc) {
+  const norm = (loc || 'all').toLowerCase();
+  _syncLocationVarsAndPills(norm);
 
   try {
     localStorage.setItem('vigie_global_location', norm);
@@ -22240,31 +22729,21 @@ function setGlobalLocation(loc) {
     localStorage.setItem('airthings_selected_location', norm);
   } catch (_) {}
 
-  // Update global location pills in topbar
-  document.querySelectorAll('.global-loc-pill').forEach(btn => {
-    btn.classList.toggle('on', (btn.dataset.globalLoc || 'all') === norm);
-  });
-
-  // Update per-tab location pills
-  document.querySelectorAll('.sinope-loc-pill, .protection-loc-pill, .daikin-loc-pill, .airthings-loc-pill, .hilo-loc-pill, .thinq-loc-pill, .midea-loc-pill, .tesla-loc-pill, #kasa-loc-pills .kasa-loc-pill, #wemo-loc-pills .wemo-loc-pill').forEach(p => {
-    p.classList.toggle('on', (p.dataset.loc || 'all') === norm);
-  });
-
   updateTopbarHiloPill();
 
-  // Re-render whichever view is currently active
-  if (activeTab === 'home') renderHomeOverviewTab(true);
-  else if (activeTab === 'climate-all') renderUnifiedClimateTab(true);
-  else if (activeTab === 'protection') renderProtectionTab(true);
-  else if (activeTab === 'sinope') renderSinopeTab();
-  else if (activeTab === 'daikin') renderDaikinTab(true);
-  else if (activeTab === 'airthings' && typeof renderAirthingsTab === 'function') renderAirthingsTab(true);
-  else if (activeTab === 'hilo') renderHiloTab(true);
-  else if (activeTab === 'thinq') renderThinqTab(true);
-  else if (activeTab === 'midea') renderMideaTab(true);
-  else if (activeTab === 'tesla') renderTeslaTab(true);
-  else if (activeTab === 'kasa') renderKasaTab(true);
-  else if (activeTab === 'wemo') renderWemoTab(true);
+  // Re-render whichever view is currently active using cached data immediately
+  if (activeTab === 'home') renderHomeOverviewTab(false);
+  else if (activeTab === 'climate-all') renderUnifiedClimateTab(false);
+  else if (activeTab === 'protection') renderProtectionTab(false);
+  else if (activeTab === 'sinope') renderSinopeTab(false);
+  else if (activeTab === 'daikin') renderDaikinTab(false);
+  else if (activeTab === 'airthings' && typeof renderAirthingsTab === 'function') renderAirthingsTab(false);
+  else if (activeTab === 'hilo') renderHiloTab(false);
+  else if (activeTab === 'thinq') renderThinqTab(false);
+  else if (activeTab === 'midea') renderMideaTab(false);
+  else if (activeTab === 'tesla') renderTeslaTab(false);
+  else if (activeTab === 'kasa') renderKasaTab(false);
+  else if (activeTab === 'wemo') renderWemoTab(false);
   else if (activeTab === 'automation') renderUnifiedSchedulesTab();
 }
 
@@ -22272,11 +22751,6 @@ document.querySelectorAll('.global-loc-pill').forEach(btn => {
   btn.addEventListener('click', () => {
     setGlobalLocation(btn.dataset.globalLoc || 'all');
   });
-});
-
-// Initialize global location on boot (defaults to 'all' unless user selected one)
-queueMicrotask(() => {
-  setGlobalLocation(localStorage.getItem('vigie_global_location') || 'all');
 });
 
 // Topbar Hilo Live Wattage Pill
@@ -22350,14 +22824,7 @@ async function _flushSinopeSetpoint(idStr) {
   try {
     while (_sinopePendingSetpoints[idStr] != null) {
       if (_sinopeSetpointTimers[idStr]) {
-        await new Promise(resolve => {
-          const check = setInterval(() => {
-            if (!_sinopeSetpointTimers[idStr]) {
-              clearInterval(check);
-              resolve();
-            }
-          }, 40);
-        });
+        return;
       }
       const targetSp = _sinopePendingSetpoints[idStr];
       if (targetSp == null) break;
@@ -22524,7 +22991,32 @@ async function setLocationOccupancyMode(locationId, mode, system = 'sinope', btn
   const lid = (locationId || '').toLowerCase();
   const sys = (system || 'sinope').toLowerCase();
   if (!lid || !['home', 'away'].includes(mode)) return;
-  if (btnEl) btnEl.disabled = true;
+
+  const prevModes = {};
+  const locsList = (lastStatus && Array.isArray(lastStatus.locations)) ? lastStatus.locations : [];
+  locsList.forEach((loc) => {
+    if ((loc.id || '').toLowerCase() !== lid) return;
+    if (sys === 'sinope' || sys === 'both') {
+      prevModes.sinope = loc.sinope_occupancy_mode;
+      loc.sinope_occupancy_mode = mode;
+      _occPendingState[`${lid}:sinope`] = { until: Date.now() + 8000, mode };
+    }
+    if (sys === 'daikin' || sys === 'both') {
+      prevModes.daikin = loc.daikin_occupancy_mode;
+      loc.daikin_occupancy_mode = mode;
+      _occPendingState[`${lid}:daikin`] = { until: Date.now() + 8000, mode };
+    }
+  });
+  _bumpStatusGen();
+  const rerenderActive = () => {
+    if (activeTab === 'home') renderHomeOverviewTab(false);
+    else if (activeTab === 'climate-all') renderUnifiedClimateTab(false);
+    else if (activeTab === 'sinope') renderSinopeTab(false);
+    else if (activeTab === 'daikin' && typeof renderDaikinTab === 'function') renderDaikinTab(false);
+    else if (activeTab === 'automation') renderUnifiedSchedulesTab();
+  };
+  rerenderActive();
+
   try {
     const r = await fetch(`/api/locations/${encodeURIComponent(lid)}/mode`, {
       method: 'POST',
@@ -22538,97 +23030,162 @@ async function setLocationOccupancyMode(locationId, mode, system = 'sinope', btn
     const j = await r.json();
     if (j.locations && lastStatus) {
       lastStatus.locations = j.locations;
+      _applyPendingOverlays(lastStatus);
     }
+    _bumpStatusGen();
+    rerenderActive();
+    // Refresh device lists in background without blocking click responsiveness
     if (sys === 'sinope' || sys === 'both') {
-      const devR = await fetch('/api/sinope/devices');
-      if (devR.ok) {
-        const devJ = await devR.json();
-        if (devJ.devices) {
-          lastSinopeDevices = devJ.devices;
-          if (lastStatus) lastStatus.sinope_devices = devJ.devices;
+      fetch('/api/sinope/devices').then(dr => dr.ok ? dr.json() : null).then(dj => {
+        if (dj?.devices) {
+          lastSinopeDevices = dj.devices;
+          if (lastStatus) lastStatus.sinope_devices = dj.devices;
+          rerenderActive();
         }
-      }
+      }).catch(() => {});
     }
     if (sys === 'daikin' || sys === 'both') {
-      const daikinR = await fetch('/api/daikin/devices');
-      if (daikinR.ok) {
-        const daikinJ = await daikinR.json();
-        if (daikinJ.devices) {
-          lastDaikinDevices = daikinJ.devices;
-          if (lastStatus) lastStatus.daikin_devices = daikinJ.devices;
+      fetch('/api/daikin/devices').then(dr => dr.ok ? dr.json() : null).then(dj => {
+        if (dj?.devices) {
+          lastDaikinDevices = dj.devices;
+          if (lastStatus) lastStatus.daikin_devices = dj.devices;
+          rerenderActive();
         }
-      }
+      }).catch(() => {});
     }
-    if (activeTab === 'home') renderHomeOverviewTab(true);
-    if (activeTab === 'climate-all') renderUnifiedClimateTab(true);
-    if (activeTab === 'sinope') renderSinopeTab();
-    if (activeTab === 'daikin' && typeof renderDaikinTab === 'function') renderDaikinTab(true);
-    if (activeTab === 'automation') renderUnifiedSchedulesTab();
   } catch (e) {
+    locsList.forEach((loc) => {
+      if ((loc.id || '').toLowerCase() !== lid) return;
+      if ('sinope' in prevModes) { loc.sinope_occupancy_mode = prevModes.sinope; delete _occPendingState[`${lid}:sinope`]; }
+      if ('daikin' in prevModes) { loc.daikin_occupancy_mode = prevModes.daikin; delete _occPendingState[`${lid}:daikin`]; }
+    });
+    _bumpStatusGen();
+    rerenderActive();
     const sysLabel = sys === 'daikin' ? 'Thermopompe' : 'Plinthes';
     showToast(`Impossible de basculer ${lid} (${sysLabel}) en mode ${mode === 'away' ? 'Absent' : 'Présent'} : ${e.message || e}`, 'err');
-  } finally {
-    if (btnEl) btnEl.disabled = false;
   }
 }
 
 async function toggleSinopeController(devId, nextOn, btnEl = null) {
   const idStr = String(devId).replace(/^sinope_/, '');
   if (!idStr) return;
-  if (btnEl) btnEl.disabled = true;
+  const targetOn = Boolean(nextOn);
+  const allLists = [lastSinopeDevices, lastStatus && lastStatus.sinope_devices];
+  const prevState = {};
+  for (const list of allLists) {
+    const dev = (list || []).find(d => String(d.id) === idStr || d.device_sn === `sinope_${idStr}`);
+    if (dev) {
+      if (prevState.is_on === undefined) {
+        prevState.is_on = dev.is_on;
+        prevState.power_w = dev.power_w;
+      }
+      dev.is_on = targetOn;
+      if (!targetOn) dev.power_w = 0;
+    }
+  }
+  const patch = targetOn ? { is_on: true } : { is_on: false, power_w: 0 };
+  _sinopeCtrlPendingState[idStr] = { until: Date.now() + 8000, patch };
+  _bumpStatusGen();
+  const rerender = () => {
+    if (activeTab === 'home') renderHomeOverviewTab(false);
+    if (activeTab === 'climate-all') renderUnifiedClimateTab(false);
+    if (activeTab === 'sinope') renderSinopeTab(false);
+    if (activeTab === 'protection') renderProtectionTab(false);
+  };
+  rerender();
+
   try {
     const r = await fetch(`/api/sinope/device/${encodeURIComponent(idStr)}/control`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ is_on: Boolean(nextOn) }),
+      body: JSON.stringify({ is_on: targetOn }),
     });
     if (!r.ok) {
       const err = await r.json().catch(() => ({}));
       throw new Error(err.detail || `HTTP ${r.status}`);
     }
     const j = await r.json();
-    const devices = (lastStatus && lastStatus.sinope_devices) || lastSinopeDevices || [];
-    const dev = devices.find(d => String(d.id) === idStr || d.device_sn === `sinope_${idStr}`);
-    if (dev) {
-      dev.is_on = Boolean(j.is_on != null ? j.is_on : nextOn);
-      if (!dev.is_on) dev.power_w = 0;
+    const finalOn = Boolean(j.is_on != null ? j.is_on : targetOn);
+    for (const list of allLists) {
+      const dev = (list || []).find(d => String(d.id) === idStr || d.device_sn === `sinope_${idStr}`);
+      if (dev) {
+        dev.is_on = finalOn;
+        if (!finalOn) dev.power_w = 0;
+      }
     }
-    if (activeTab === 'home') renderHomeOverviewTab(true);
-    if (activeTab === 'climate-all') renderUnifiedClimateTab(true);
-    if (activeTab === 'sinope') renderSinopeTab();
-    if (activeTab === 'protection') renderProtectionTab();
+    _bumpStatusGen();
+    rerender();
   } catch (e) {
+    delete _sinopeCtrlPendingState[idStr];
+    for (const list of allLists) {
+      const dev = (list || []).find(d => String(d.id) === idStr || d.device_sn === `sinope_${idStr}`);
+      if (dev && prevState.is_on !== undefined) {
+        dev.is_on = prevState.is_on;
+        dev.power_w = prevState.power_w;
+      }
+    }
+    _bumpStatusGen();
+    rerender();
     showToast(`Impossible de commuter le contrôleur : ${e.message || e}`, 'err');
-  } finally {
-    if (btnEl) btnEl.disabled = false;
   }
 }
 
 async function toggleHomeMideaPower(deviceId, nextPower, btnEl = null) {
   if (!deviceId) return;
-  if (btnEl) { btnEl.disabled = true; btnEl.textContent = '⏳…'; }
+  const targetPower = Boolean(nextPower);
+  const prevState = {};
+  const lists = [lastMideaDevices, lastStatus && lastStatus.midea_devices];
+  for (const list of lists) {
+    const match = (list || []).find(d => String(d.device_id) === String(deviceId));
+    if (match) {
+      if (prevState.power === undefined) {
+        prevState.power = match.power;
+        prevState.compressor_running = match.compressor_running;
+      }
+      match.power = targetPower;
+      if (!targetPower) match.compressor_running = false;
+    }
+  }
+  _mideaPendingState[String(deviceId)] = {
+    until: Date.now() + 8000,
+    patch: targetPower ? { power: true } : { power: false, compressor_running: false },
+  };
+  _bumpStatusGen();
+  renderHomeOverviewTab(false);
+
   try {
     const r = await fetch(`/api/midea/device/${encodeURIComponent(deviceId)}/control`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ power: Boolean(nextPower) }),
+      body: JSON.stringify({ power: targetPower }),
     });
     if (!r.ok) {
       const err = await r.json().catch(() => ({}));
       throw new Error(err.detail || `HTTP ${r.status}`);
     }
     const j = await r.json().catch(() => ({}));
-    const list = (lastStatus && lastStatus.midea_devices) || lastMideaDevices || [];
-    const match = list.find(d => String(d.device_id) === String(deviceId));
-    if (match) {
-      match.power = Boolean(j.device?.power ?? nextPower);
-      if (!match.power) match.compressor_running = false;
+    const confirmed = Boolean(j.device?.power ?? targetPower);
+    for (const list of lists) {
+      const match = (list || []).find(d => String(d.device_id) === String(deviceId));
+      if (match) {
+        match.power = confirmed;
+        if (!confirmed) match.compressor_running = false;
+      }
     }
-    renderHomeOverviewTab();
+    _bumpStatusGen();
+    renderHomeOverviewTab(false);
   } catch (e) {
+    delete _mideaPendingState[String(deviceId)];
+    for (const list of lists) {
+      const match = (list || []).find(d => String(d.device_id) === String(deviceId));
+      if (match && prevState.power !== undefined) {
+        match.power = prevState.power;
+        match.compressor_running = prevState.compressor_running;
+      }
+    }
+    _bumpStatusGen();
     showToast(`Impossible de commander le déshumidificateur : ${e.message || e}`, 'err');
-    if (btnEl) btnEl.disabled = false;
-    renderHomeOverviewTab();
+    renderHomeOverviewTab(false);
   }
 }
 window.toggleHomeMideaPower = toggleHomeMideaPower;
@@ -24301,6 +24858,9 @@ let _showIdleDisaggDevices = false;
 
 function computeWholeHomePowerBreakdown(locFilter = 'all') {
   const normLoc = (locFilter || 'all').toLowerCase();
+  if (_wholeHomeBreakdownMemo.gen === _statusGen && _wholeHomeBreakdownMemo.byLoc[normLoc]) {
+    return _wholeHomeBreakdownMemo.byLoc[normLoc];
+  }
   const matchLoc = (itemLoc) => normLoc === 'all' || (itemLoc || 'maison').toLowerCase() === normLoc;
 
   const allMeters = (lastStatus && lastStatus.hilo_meters) || lastHiloMeters || [];
@@ -24750,7 +25310,7 @@ function computeWholeHomePowerBreakdown(locFilter = 'all') {
                     + (chaletHasLiveMeter ? Math.max(chaletMeterW, Math.round(locTracked.chalet)) : Math.round(locTracked.chalet));
   }
 
-  return {
+  const _res = {
     hasMeter,
     hasLiveMeter,
     meterTotalW,
@@ -24766,6 +25326,12 @@ function computeWholeHomePowerBreakdown(locFilter = 'all') {
     categories: Object.values(categories),
     rows,
   };
+  if (_wholeHomeBreakdownMemo.gen !== _statusGen) {
+    _wholeHomeBreakdownMemo.gen = _statusGen;
+    _wholeHomeBreakdownMemo.byLoc = {};
+  }
+  _wholeHomeBreakdownMemo.byLoc[normLoc] = _res;
+  return _res;
 }
 
 function renderHiloDisaggregation(locFilter = _globalLocation) {
@@ -24953,7 +25519,7 @@ function renderHiloDisaggregation(locFilter = _globalLocation) {
 // ============================================================
 let _airthingsSelectedLocation = localStorage.getItem('vigie_global_location') || localStorage.getItem('airthings_selected_location') || 'all';
 let _airthingsRadonUnit = localStorage.getItem('airthings_radon_unit') || 'bq'; // 'bq' | 'pci'
-let lastAirthingsDevices = [];
+let lastAirthingsDevices = loadStoredCache('airthings_devices', []);
 let _lastAirthingsPollTs = null;
 let _airthingsSelectedDeviceSn = null;
 let _airthingsHistoryHours = 24;
@@ -24988,6 +25554,10 @@ function getRadonStatusMeta(bqVal) {
   return { status: 'high', label: 'Action (≥ 200 Bq/m³)', color: '#ef4444', bg: 'rgba(239,68,68,0.16)' };
 }
 
+let _airthingsLastRenderedSignature = '';
+const _airthingsHistByRange = {};
+let _airthingsHistSeq = 0;
+
 async function renderAirthingsTab(force = false) {
   const container = $('airthings-devices-container');
   const emptyCard = $('airthings-empty');
@@ -25004,6 +25574,7 @@ async function renderAirthingsTab(force = false) {
         const j = await devRes.json();
         if (j.devices) {
           lastAirthingsDevices = j.devices;
+          saveStoredCache('airthings_devices', j.devices);
           if (lastStatus) lastStatus.airthings_devices = j.devices;
         }
         _airthingsCredsConfigured = Boolean(j.configured);
@@ -25138,12 +25709,40 @@ async function renderAirthingsTab(force = false) {
   }
 
   if (!allDevs.length) {
+    _airthingsLastRenderedSignature = '';
     if (emptyCard) emptyCard.hidden = false;
     if (histCard) histCard.hidden = true;
     container.innerHTML = '';
     return;
   }
   if (emptyCard) emptyCard.hidden = true;
+
+  const atSig = JSON.stringify({
+    loc: _airthingsSelectedLocation,
+    unit: _airthingsRadonUnit,
+    tempU: getTempUnit(),
+    hasDaikin: allDaikinDevs.map(d => (d.location_id || 'maison').toLowerCase()),
+    devs: filtered.map(d => ({
+      id: d.id,
+      sn: d.device_sn,
+      name: d.name,
+      loc: d.location_id,
+      st: d.radon_short_term_bq,
+      lt: d.radon_long_term_bq,
+      t: d.temp_c,
+      h: d.humidity_pct,
+      co2: d.co2_ppm,
+      voc: d.voc_ppb,
+      p: d.pressure_hpa,
+      pm: d.pm25_ugm3,
+      bat: d.battery_pct,
+      online: d.online,
+    })),
+  });
+  if (!force && (_isContainerPointerBusy(container) || container.contains(document.activeElement) || atSig === _airthingsLastRenderedSignature)) {
+    return;
+  }
+  _airthingsLastRenderedSignature = atSig;
 
   container.innerHTML = filtered.map(d => {
     const shortMeta = getRadonStatusMeta(d.radon_short_term_bq);
@@ -25323,13 +25922,25 @@ function openAirthingsDaikinRuleQuickCreator(deviceName = 'Airthings') {
   });
 }
 
-async function loadAndDrawAirthingsHistory(deviceSn, hours = 24) {
+async function loadAndDrawAirthingsHistory(deviceSn, hours = 24, force = false) {
   if (!deviceSn) return;
+  const cacheKey = `${deviceSn}_${hours}`;
+  const now = Date.now();
+  const cached = _airthingsHistByRange[cacheKey];
+  if (cached && cached.data) {
+    _airthingsHistoryCache[deviceSn] = cached.data;
+    drawAirthingsHistoryChart(cached.data);
+    drawAirthingsHumidityChart(cached.data);
+    if (!force && (now - cached.ts) < 45000) return;
+  }
+  const reqSeq = ++_airthingsHistSeq;
   try {
     const r = await fetch(`/api/airthings/history/device?device_sn=${encodeURIComponent(deviceSn)}&hours=${hours}`);
-    if (!r.ok) return;
+    if (!r.ok || reqSeq !== _airthingsHistSeq) return;
     const j = await r.json();
+    if (reqSeq !== _airthingsHistSeq) return;
     const pts = j.history || j.samples || [];
+    _airthingsHistByRange[cacheKey] = { ts: Date.now(), data: pts };
     _airthingsHistoryCache[deviceSn] = pts;
     drawAirthingsHistoryChart(pts);
     drawAirthingsHumidityChart(pts);
@@ -25480,8 +26091,7 @@ function drawAirthingsHistoryChart(samples) {
     const p = samples[idx];
     if (!p) return '';
     const d = new Date(p.ts * 1000);
-    const tsStr = d.toLocaleDateString('fr-CA', { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' +
-                  d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+    const tsStr = _fmtDateWeekdayShortMD.format(d) + ' ' + _fmtTimeHM.format(d);
     const stVal = convRadon(p.radon_short_term_bq);
     const ltVal = convRadon(p.radon_long_term_bq);
     const unitLbl = isPci ? 'pCi/L' : 'Bq/m³';
@@ -25632,8 +26242,7 @@ function drawAirthingsHumidityChart(samples) {
     const p = plotSamples[idx];
     if (!p) return '';
     const d = new Date(p.ts * 1000);
-    const tsStr = d.toLocaleDateString('fr-CA', { weekday: 'short', month: 'short', day: 'numeric' }) + ' ' +
-                  d.toLocaleTimeString('fr-CA', { hour: '2-digit', minute: '2-digit' });
+    const tsStr = _fmtDateWeekdayShortMD.format(d) + ' ' + _fmtTimeHM.format(d);
     const humStr = p.humidity_pct != null ? `${Number(p.humidity_pct).toFixed(1).replace('.0', '')} %` : '—';
     const tempStr = p.temp_c != null ? formatTemp(p.temp_c, 1) : '—';
     return `

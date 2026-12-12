@@ -26,6 +26,8 @@ from typing import Any
 
 import httpx
 
+from http_pool import shared_async_client
+
 from errors import ConfigError, IntegrationError, TransientError
 import location
 import locations
@@ -107,7 +109,7 @@ class TeslaClient:
         now = time.time()
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as http:
+            async with shared_async_client(scope="tesla", timeout=self.timeout, httpx_mod=httpx) as http:
                 # Fetch vitals
                 res_vitals = await http.get(f"{base_url}/api/1/vitals")
                 if res_vitals.status_code != 200:
@@ -256,7 +258,7 @@ class TeslaClient:
         else:
             payload["scope"] = "openid email offline_access"
 
-        async with httpx.AsyncClient(timeout=self.timeout) as http:
+        async with shared_async_client(scope="tesla", timeout=self.timeout, httpx_mod=httpx) as http:
             res = await http.post(
                 TESLA_AUTH_URL,
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
@@ -318,7 +320,7 @@ class TeslaClient:
 
         vehicles: list[dict[str, Any]] = []
 
-        async with httpx.AsyncClient(timeout=self.timeout) as http:
+        async with shared_async_client(scope="tesla", timeout=self.timeout, httpx_mod=httpx) as http:
             # 1. Discover vehicles and energy sites
             vehicle_list: list[dict[str, Any]] = []
             working_base_url: str | None = None
@@ -507,7 +509,7 @@ class TeslaClient:
         }
         now = time.time()
 
-        async with httpx.AsyncClient(timeout=self.timeout) as http:
+        async with shared_async_client(scope="tesla", timeout=self.timeout, httpx_mod=httpx) as http:
             for base_url in base_urls:
                 try:
                     res = await http.get(f"{base_url}/api/1/vehicles", headers=headers)
@@ -732,7 +734,7 @@ class TeslaClient:
         now = time.time()
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as http:
+            async with shared_async_client(scope="tesla", timeout=self.timeout, httpx_mod=httpx) as http:
                 # Cache site_info and geolocation if available
                 if site_id not in self._cached_site_info:
                     try:
@@ -868,7 +870,7 @@ class TeslaClient:
         test_ip = (maison_twc_ip or tesla_creds.DEFAULT_MAISON_TWC_IP).strip()
         if test_ip:
             try:
-                async with httpx.AsyncClient(timeout=4.0) as http:
+                async with shared_async_client(scope="tesla", timeout=4.0, httpx_mod=httpx) as http:
                     res = await http.get(f"http://{test_ip}/api/1/vitals")
                     if res.status_code == 200:
                         v = res.json()
@@ -919,7 +921,7 @@ class TeslaClient:
                         "User-Agent": "TeslaApp/4.34.0",
                     }
                     last_err = "401 Unauthorized"
-                    async with httpx.AsyncClient(timeout=6.0) as http:
+                    async with shared_async_client(scope="tesla", timeout=6.0, httpx_mod=httpx) as http:
                         for b_url in base_urls:
                             for endpoint in ["/api/1/products", "/api/1/vehicles"]:
                                 try:

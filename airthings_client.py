@@ -20,6 +20,8 @@ from typing import Any
 
 import httpx
 
+from http_pool import shared_async_client
+
 import airthings_creds
 
 log = logging.getLogger("airthings_client")
@@ -300,7 +302,7 @@ class AirthingsClient:
     ) -> tuple[bool, str, int]:
         """Validate Client ID & Secret against Airthings API and return (ok, msg, device_count)."""
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
+            async with shared_async_client(scope="airthings", timeout=15.0, httpx_mod=httpx) as client:
                 token = await self._get_access_token(
                     client, client_id, client_secret, force_refresh=True
                 )
@@ -442,7 +444,7 @@ class AirthingsClient:
             seen_client_ids: set[str] = set()
             updated_devices: dict[str, dict[str, Any]] = dict(self._devices_by_id)
 
-            async with httpx.AsyncClient(timeout=20.0) as client:
+            async with shared_async_client(scope="airthings", timeout=20.0, httpx_mod=httpx) as client:
                 for loc_id, cred in all_creds.items():
                     cid = str(cred.get("client_id") or "").strip()
                     csec = str(cred.get("client_secret") or "").strip()

@@ -111,7 +111,6 @@ CREATE TABLE IF NOT EXISTS samples (
 );
 
 CREATE INDEX IF NOT EXISTS idx_samples_bucket ON samples(bucket);
-CREATE INDEX IF NOT EXISTS idx_samples_dev_bucket ON samples(device_sn, bucket);
 
 CREATE TABLE IF NOT EXISTS forecast_predictions (
     device_sn     TEXT NOT NULL,
@@ -181,6 +180,7 @@ CREATE TABLE IF NOT EXISTS solar_charge_decisions (
     PRIMARY KEY (decided_at, device_sn)
 );
 CREATE INDEX IF NOT EXISTS idx_solar_sc_decided ON solar_charge_decisions(decided_at);
+CREATE INDEX IF NOT EXISTS idx_solar_sc_dev_decided ON solar_charge_decisions(device_sn, decided_at);
 
 -- Daily denormalized summary: one row per (local-date, device) with the
 -- noteworthy moments labelled — sunset SOC + sunrise SOC, predicted vs
@@ -373,33 +373,151 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
     def __init__(self, path: str = DEFAULT_DB) -> None:
         self.path = path
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._cache_lock = threading.Lock()
+        self._write_con: sqlite3.Connection | None = None
+        self._read_local = threading.local()
+        self._read_cons: list[sqlite3.Connection] = []
+        self._read_cons_lock = threading.Lock()
+        self._internal_write_depth = 0
+        # Read caches (all invalidated automatically per device_sn on writes,
+        # or globally if an external caller mutates DB via _conn() directly).
+        self._pre_today_totals_cache: dict[str, tuple[int, tuple[float, float, float, float, float]]] = {}
+        self._window_pre_cache: dict[tuple[str, int, int, int], tuple[tuple[float, float, float, float, float], tuple[float, float, float, float, float]]] = {}
+        self._totals_ttl_cache: dict[str, tuple[float, int, DeviceTotals]] = {}
+        self._today_wh_cache: dict[str, tuple[float, int, float]] = {}
+        self._active_runtime_cache: dict[tuple[str, int], tuple[float, int]] = {}
+        self._fan_runtime_cache: dict[tuple[str, int], tuple[float, dict[str, int]]] = {}
+        self._open_min_cache: dict[tuple[str, int], tuple[float, int]] = {}
+        self._all_totals_cache: tuple[float, list[dict]] | None = None
         # per-device last-reading state for trapezoidal integration
         self._last: dict[str, tuple[float, float, float, float, float]] = {}
         # ^ device_sn -> (ts, input_w, output_w, solar_w, ac_input_w)
         self._init()
         log.info("Energy DB at %s", path)
 
+    @staticmethod
+    def _configure_conn(con: sqlite3.Connection, *, readonly: bool = False) -> None:
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA busy_timeout = 5000")
+        if readonly:
+            con.execute("PRAGMA query_only = ON")
+        else:
+            con.execute("PRAGMA journal_mode = WAL")
+            con.execute("PRAGMA synchronous = NORMAL")
+        con.execute("PRAGMA cache_size = -65536")
+        con.execute("PRAGMA temp_store = MEMORY")
+        con.execute("PRAGMA mmap_size = 268435456")
+
+    def _get_write_con(self) -> sqlite3.Connection:
+        con = self._write_con
+        if con is None:
+            con = sqlite3.connect(self.path, timeout=10.0, check_same_thread=False)
+            self._configure_conn(con, readonly=False)
+            self._write_con = con
+        return con
+
+    def _get_read_con(self) -> sqlite3.Connection:
+        con = getattr(self._read_local, "con", None)
+        if con is not None:
+            return con
+        con = sqlite3.connect(self.path, timeout=10.0, check_same_thread=False)
+        self._configure_conn(con, readonly=True)
+        self._read_local.con = con
+        with self._read_cons_lock:
+            self._read_cons.append(con)
+        return con
+
+    def _invalidate_all_caches(self) -> None:
+        with self._cache_lock:
+            self._pre_today_totals_cache.clear()
+            self._window_pre_cache.clear()
+            self._totals_ttl_cache.clear()
+            self._today_wh_cache.clear()
+            self._active_runtime_cache.clear()
+            self._fan_runtime_cache.clear()
+            self._open_min_cache.clear()
+            self._all_totals_cache = None
+
+    def _invalidate_device_caches(self, device_sn: str, *, clear_pre_today: bool = False) -> None:
+        if not device_sn:
+            return
+        with self._cache_lock:
+            self._totals_ttl_cache.pop(device_sn, None)
+            self._today_wh_cache.pop(device_sn, None)
+            self._all_totals_cache = None
+            if clear_pre_today:
+                self._pre_today_totals_cache.pop(device_sn, None)
+                for k in [k for k in self._window_pre_cache if k[0] == device_sn]:
+                    self._window_pre_cache.pop(k, None)
+            for k in [k for k in self._active_runtime_cache if k[0] == device_sn]:
+                self._active_runtime_cache.pop(k, None)
+            for k in [k for k in self._fan_runtime_cache if k[0] == device_sn]:
+                self._fan_runtime_cache.pop(k, None)
+            for k in [k for k in self._open_min_cache if k[0] == device_sn]:
+                self._open_min_cache.pop(k, None)
+
     @contextmanager
     def _conn(self):
         with self._lock:
-            con = sqlite3.connect(self.path, timeout=5.0)
-            # sqlite3.Row supports BOTH index access (r[0]) and dict-style
-            # access (r["device_sn"]), so flipping this on is backwards-
-            # compatible with all existing index-based callers and lets
-            # new code write `dict(r)` to materialize a row in one step.
-            con.row_factory = sqlite3.Row
+            con = self._get_write_con()
             try:
-                con.execute("PRAGMA journal_mode=WAL")
-                con.execute("PRAGMA synchronous=NORMAL")
                 yield con
                 con.commit()
+            except Exception:
+                try:
+                    con.rollback()
+                except Exception:
+                    pass
+                raise
+            else:
+                if self._internal_write_depth == 0:
+                    self._invalidate_all_caches()
+
+    @contextmanager
+    def _internal_conn(self):
+        with self._lock:
+            self._internal_write_depth += 1
+            try:
+                with self._conn() as c:
+                    yield c
             finally:
-                con.close()
+                self._internal_write_depth -= 1
+
+    @contextmanager
+    def _read_conn(self):
+        con = self._get_read_con()
+        try:
+            yield con
+        finally:
+            try:
+                con.rollback()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._write_con is not None:
+                try:
+                    self._write_con.close()
+                except Exception:
+                    pass
+                self._write_con = None
+        with self._read_cons_lock:
+            for con in self._read_cons:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+            self._read_cons.clear()
+        self._read_local = threading.local()
+        self._invalidate_all_caches()
 
     def _init(self) -> None:
-        with self._conn() as c:
+        with self._internal_conn() as c:
             c.executescript(SCHEMA)
+            # Drop legacy duplicate of PRIMARY KEY (device_sn, bucket) (~161 MB on prod DB).
+            c.execute("DROP INDEX IF EXISTS idx_samples_dev_bucket")
             # Backfill columns added after the original schema ship — pre-v0.1.0
             # databases won't have solar_wh / last_solar_w; ALTER TABLE adds them
             # with DEFAULT so existing rows are valid.
@@ -458,6 +576,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                 c.execute("ALTER TABLE devices ADD COLUMN location_id TEXT")
             if "metadata_json" not in existing_dev:
                 c.execute("ALTER TABLE devices ADD COLUMN metadata_json TEXT")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_devices_location ON devices(location_id)")
             # smart_charge_decisions: baseline_predicted_sunrise_soc_pct added
             # so we can distinguish floor-clamp (predicted == target) from
             # structural pessimism (baseline well under target) on historic
@@ -503,7 +622,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         if not device_sn:
             return
         now = int(time.time())
-        with self._conn() as c:
+        with self._internal_conn() as c:
             c.execute(
                 """INSERT INTO devices (device_sn, name, model_code, model_name,
                                         first_seen, last_seen, brand, device_type,
@@ -558,7 +677,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                                   float(solar_charge_diverted_w))
         if prev is None:
             bucket = int(ts // BUCKET_S) * BUCKET_S
-            with self._conn() as c:
+            with self._internal_conn() as c:
                 c.execute(
                     """INSERT INTO samples
                            (device_sn, bucket, input_wh, output_wh, solar_wh, ac_input_wh,
@@ -580,6 +699,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                     (device_sn, bucket, int(input_w), int(output_w), int(solar_w), int(ac_input_w),
                      battery_pct, battery_temp_c, outdoor_temp_c, equipment_status, state_json),
                 )
+            self._invalidate_device_caches(device_sn, clear_pre_today=False)
             return  # need two samples to integrate Wh
         # Back-compat: pre-feature ticks stored a 5-tuple. Defensively
         # unpack as 6 with a 0 default.
@@ -611,7 +731,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         div_wh = min(div_wh, out_wh)
         bucket = int(ts // BUCKET_S) * BUCKET_S
 
-        with self._conn() as c:
+        with self._internal_conn() as c:
             c.execute(
                 """INSERT INTO samples
                        (device_sn, bucket, input_wh, output_wh, solar_wh, ac_input_wh,
@@ -645,6 +765,10 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                  int(input_w), int(output_w), int(solar_w), int(ac_input_w),
                  battery_pct, battery_temp_c, outdoor_temp_c, equipment_status, state_json),
             )
+        with self._cache_lock:
+            cached_pre = self._pre_today_totals_cache.get(device_sn)
+            clear_pre = bool(cached_pre is not None and bucket < cached_pre[0])
+        self._invalidate_device_caches(device_sn, clear_pre_today=clear_pre)
 
 
     def record_load(self, device_sn: str, ts: float,
@@ -691,21 +815,31 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
 
     def fan_runtime_summary(self, device_sn: str, hours: int = 1) -> dict[str, int]:
         """Return circulating and total blower fan run time in minutes over the last `hours` hours."""
+        cache_key = (device_sn, int(hours))
+        mono = time.monotonic()
+        with self._cache_lock:
+            cached = self._fan_runtime_cache.get(cache_key)
+            if cached and (mono - cached[0]) < 15.0:
+                return dict(cached[1])
+
         now = int(time.time())
         window_sec = max(1, int(hours)) * 3600
         since = now - window_sec
-        with self._conn() as c:
+        with self._read_conn() as c:
             rows = c.execute(
                 "SELECT bucket, equipment_status FROM samples WHERE device_sn = ? AND bucket >= ? ORDER BY bucket ASC",
                 (device_sn, since),
             ).fetchall()
 
         if not rows:
-            return {
+            res = {
                 "circulating_min": 0,
                 "total_fan_min": 0,
                 "window_hours": int(hours),
             }
+            with self._cache_lock:
+                self._fan_runtime_cache[cache_key] = (mono, res)
+            return dict(res)
 
         circ_sec = 0
         total_sec = 0
@@ -724,21 +858,54 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                 total_sec += dur
 
         max_min = int(hours) * 60
-        return {
+        res = {
             "circulating_min": min(max_min, round(circ_sec / 60)),
             "total_fan_min": min(max_min, round(total_sec / 60)),
             "window_hours": int(hours),
         }
+        with self._cache_lock:
+            self._fan_runtime_cache[cache_key] = (mono, res)
+        return dict(res)
 
     def active_runtime_min(self, device_sn: str, hours: int = 24) -> int:
         """Return active on-state runtime in minutes over the last `hours` hours (equipment_status = 1)."""
-        since = int(time.time()) - max(1, int(hours)) * 3600
-        with self._conn() as c:
+        h = max(1, int(hours))
+        cache_key = (device_sn, h)
+        mono = time.monotonic()
+        with self._cache_lock:
+            cached = self._active_runtime_cache.get(cache_key)
+            if cached and (mono - cached[0]) < 15.0:
+                return cached[1]
+        since = int(time.time()) - h * 3600
+        with self._read_conn() as c:
             r = c.execute(
                 "SELECT COUNT(*) FROM samples WHERE device_sn = ? AND bucket >= ? AND equipment_status = 1",
                 (device_sn, since),
             ).fetchone()
-            return int(r[0] or 0)
+            val = int(r[0] or 0)
+        with self._cache_lock:
+            self._active_runtime_cache[cache_key] = (mono, val)
+        return val
+
+    def status_open_minutes_24h(self, device_sn: str, hours: int = 24) -> int:
+        """Return minutes where equipment_status IN (1, 2, 3) (e.g. myQ open/opening/stopped)."""
+        h = max(1, int(hours))
+        cache_key = (device_sn, h)
+        mono = time.monotonic()
+        with self._cache_lock:
+            cached = self._open_min_cache.get(cache_key)
+            if cached and (mono - cached[0]) < 15.0:
+                return cached[1]
+        since = int(time.time()) - h * 3600
+        with self._read_conn() as c:
+            r = c.execute(
+                "SELECT COUNT(*) FROM samples WHERE device_sn = ? AND bucket >= ? AND equipment_status IN (1, 2, 3)",
+                (device_sn, since),
+            ).fetchone()
+            val = int(r[0] or 0)
+        with self._cache_lock:
+            self._open_min_cache[cache_key] = (mono, val)
+        return val
 
     def record_dehumidifier(
         self,
@@ -792,7 +959,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
     def dehumidifier_runtime_summary(self, device_sn: str, hours: int = 24) -> dict[str, Any]:
         """Return runtime breakdown (minutes in each state) and energy over the last `hours` hours."""
         since = int(time.time()) - max(1, int(hours)) * 3600
-        with self._conn() as c:
+        with self._read_conn() as c:
             rows = c.execute(
                 """SELECT equipment_status, COUNT(*), SUM(output_wh)
                    FROM samples
@@ -1203,7 +1370,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         else:
             step_s = max(BUCKET_S, int(step_s))
 
-        with self._conn() as c:
+        with self._read_conn() as c:
             rows = c.execute(
                 """SELECT (bucket / ?) * ? AS b,
                           AVG(battery_temp_c) AS radon_st_bq,
@@ -1283,7 +1450,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         now_ts = int(time.time())
         since = now_ts - max(1, int(hours)) * 3600
         bucket_s = max(BUCKET_S, int(bucket_s))
-        with self._conn() as c:
+        with self._read_conn() as c:
             rows = c.execute(
                 """SELECT (bucket / ?) * ? AS b,
                           SUM(output_wh) AS out_wh,
@@ -1333,12 +1500,14 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         now_ts = int(time.time())
         base_ts = (int(period_start_ts) // 3600) * 3600
 
-        with self._conn() as c:
-            for minute in range(60):
-                bucket = base_ts + minute * 60
-                if bucket > now_ts:
-                    break
-                c.execute(
+        params_list = [
+            (device_sn, base_ts + minute * 60, wh_per_min, avg_w, water_temp_c, wh_per_min, avg_w)
+            for minute in range(60)
+            if base_ts + minute * 60 <= now_ts
+        ]
+        if params_list:
+            with self._internal_conn() as c:
+                c.executemany(
                     """INSERT INTO samples
                            (device_sn, bucket, input_wh, output_wh, solar_wh, ac_input_wh,
                             solar_charge_diverted_wh,
@@ -1354,8 +1523,9 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                          battery_temp_c = COALESCE(battery_temp_c, excluded.battery_temp_c),
                          sample_count = MAX(sample_count, 1)
                     """,
-                    (device_sn, bucket, wh_per_min, avg_w, water_temp_c, wh_per_min, avg_w),
+                    params_list,
                 )
+            self._invalidate_device_caches(device_sn, clear_pre_today=True)
 
     def record_metered_daily_consumption(
         self,
@@ -1374,12 +1544,14 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         now_ts = int(time.time())
         base_ts = (int(day_start_ts) // 86400) * 86400
 
-        with self._conn() as c:
-            for minute in range(1440):
-                bucket = base_ts + minute * 60
-                if bucket > now_ts:
-                    break
-                c.execute(
+        params_list = [
+            (device_sn, base_ts + minute * 60, wh_per_min, avg_w, wh_per_min, avg_w)
+            for minute in range(1440)
+            if base_ts + minute * 60 <= now_ts
+        ]
+        if params_list:
+            with self._internal_conn() as c:
+                c.executemany(
                     """INSERT INTO samples
                            (device_sn, bucket, input_wh, output_wh, solar_wh, ac_input_wh,
                             solar_charge_diverted_wh,
@@ -1389,8 +1561,9 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                        VALUES (?, ?, 0.0, ?, 0.0, 0.0, 0.0, 0, ?, 0, 0, NULL, NULL, NULL, NULL, ?, ?, 1)
                        ON CONFLICT(device_sn, bucket) DO NOTHING
                     """,
-                    (device_sn, bucket, wh_per_min, avg_w, wh_per_min, avg_w),
+                    params_list,
                 )
+            self._invalidate_device_caches(device_sn, clear_pre_today=True)
 
     def delete_device_samples(
         self,
@@ -1399,7 +1572,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         until_ts: int | None = None,
     ) -> int:
         """Delete sample records for a device, optionally scoped by timestamp range."""
-        with self._conn() as c:
+        with self._internal_conn() as c:
             if since_ts is not None and until_ts is not None:
                 cur = c.execute(
                     "DELETE FROM samples WHERE device_sn = ? AND bucket >= ? AND bucket <= ?",
@@ -1417,11 +1590,13 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                 )
             else:
                 cur = c.execute("DELETE FROM samples WHERE device_sn = ?", (device_sn,))
-            return cur.rowcount
+            rc = cur.rowcount
+        self._invalidate_device_caches(device_sn, clear_pre_today=True)
+        return rc
 
     # ---------- queries ----------
     def list_devices(self, location_id: str | None = None) -> list[dict]:
-        with self._conn() as c:
+        with self._read_conn() as c:
             if location_id and location_id.lower() != "all":
                 rows = c.execute(
                     """SELECT device_sn, name, model_code, model_name,
@@ -1443,7 +1618,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         """Return (total_output_wh, sample_count) for a device within [start_ts, end_ts)."""
         if not device_sn or end_ts <= start_ts:
             return (0.0, 0)
-        with self._conn() as c:
+        with self._read_conn() as c:
             row = c.execute(
                 """SELECT COALESCE(SUM(output_wh), 0.0), COUNT(*)
                    FROM samples
@@ -1459,15 +1634,23 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         """
         if not location_id or end_ts <= start_ts:
             return (0.0, 0)
-        with self._conn() as c:
+        with self._read_conn() as c:
+            dev_rows = c.execute(
+                """SELECT device_sn FROM devices
+                   WHERE LOWER(location_id) = LOWER(?)
+                     AND LOWER(COALESCE(device_type, '')) NOT IN ('meter', 'smart_meter', 'leak_sensor', 'valve')""",
+                (location_id,),
+            ).fetchall()
+            sns = [r[0] for r in dev_rows]
+            if not sns:
+                return (0.0, 0)
+            ph = ",".join("?" * len(sns))
             row = c.execute(
-                """SELECT COALESCE(SUM(s.output_wh), 0.0), COUNT(*)
-                   FROM samples s
-                   JOIN devices d ON s.device_sn = d.device_sn
-                   WHERE LOWER(d.location_id) = LOWER(?)
-                     AND LOWER(COALESCE(d.device_type, '')) NOT IN ('meter', 'smart_meter', 'leak_sensor', 'valve')
-                     AND s.bucket >= ? AND s.bucket < ?""",
-                (location_id, int(start_ts), int(end_ts)),
+                f"""SELECT COALESCE(SUM(output_wh), 0.0), COUNT(*)
+                    FROM samples
+                    WHERE device_sn IN ({ph})
+                      AND bucket >= ? AND bucket < ?""",
+                [*sns, int(start_ts), int(end_ts)],
             ).fetchone()
         return (float(row[0] or 0.0), int(row[1] or 0))
 
@@ -1487,52 +1670,57 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         now_ts = int(time.time())
         since = now_ts - hours * 3600
         bucket_s = max(60, int(bucket_s))
-        type_exclusion = (
-            "AND LOWER(COALESCE(d.device_type, '')) NOT IN ('meter', 'smart_meter', 'leak_sensor', 'valve')"
-            if brand is None else ""
-        )
-        with self._conn() as c:
+        with self._read_conn() as c:
+            clauses: list[str] = []
+            dev_params: list[Any] = []
             if location_id and location_id.lower() != "all":
-                rows = c.execute(
-                    f"""SELECT (s.bucket / ?) * ? AS b,
-                              SUM(s.output_wh) AS out_wh,
-                              SUM(s.last_output_w) AS out_w,
-                              AVG(CASE WHEN d.device_type = 'thermostat' AND s.battery_temp_c IS NOT NULL THEN s.battery_temp_c ELSE NULL END) AS avg_temp_c,
-                              SUM(CASE WHEN d.device_type = 'thermostat' THEN s.output_wh ELSE 0 END) AS therm_wh,
-                              SUM(CASE WHEN d.device_type != 'thermostat' THEN s.output_wh ELSE 0 END) AS ctrl_wh,
-                              SUM(CASE WHEN d.device_type = 'thermostat' THEN s.last_output_w ELSE 0 END) AS therm_last_w,
-                              SUM(CASE WHEN d.device_type != 'thermostat' THEN s.last_output_w ELSE 0 END) AS ctrl_last_w,
-                              COUNT(DISTINCT s.device_sn) AS dev_count
-                       FROM samples s
-                       JOIN devices d ON s.device_sn = d.device_sn
-                       WHERE LOWER(d.location_id) = LOWER(?)
-                         AND (d.brand = ? OR ? IS NULL)
-                         {type_exclusion}
-                         AND s.bucket >= ? AND s.bucket <= ?
-                       GROUP BY b
-                       ORDER BY b ASC""",
-                    (bucket_s, bucket_s, location_id, brand, brand, since, now_ts)
-                ).fetchall()
+                clauses.append("LOWER(location_id) = LOWER(?)")
+                dev_params.append(location_id)
+            if brand is not None:
+                clauses.append("brand = ?")
+                dev_params.append(brand)
             else:
-                rows = c.execute(
-                    f"""SELECT (s.bucket / ?) * ? AS b,
-                              SUM(s.output_wh) AS out_wh,
-                              SUM(s.last_output_w) AS out_w,
-                              AVG(CASE WHEN d.device_type = 'thermostat' AND s.battery_temp_c IS NOT NULL THEN s.battery_temp_c ELSE NULL END) AS avg_temp_c,
-                              SUM(CASE WHEN d.device_type = 'thermostat' THEN s.output_wh ELSE 0 END) AS therm_wh,
-                              SUM(CASE WHEN d.device_type != 'thermostat' THEN s.output_wh ELSE 0 END) AS ctrl_wh,
-                              SUM(CASE WHEN d.device_type = 'thermostat' THEN s.last_output_w ELSE 0 END) AS therm_last_w,
-                              SUM(CASE WHEN d.device_type != 'thermostat' THEN s.last_output_w ELSE 0 END) AS ctrl_last_w,
-                              COUNT(DISTINCT s.device_sn) AS dev_count
-                       FROM samples s
-                       JOIN devices d ON s.device_sn = d.device_sn
-                       WHERE (d.brand = ? OR ? IS NULL)
-                         {type_exclusion}
-                         AND s.bucket >= ? AND s.bucket <= ?
-                       GROUP BY b
-                       ORDER BY b ASC""",
-                    (bucket_s, bucket_s, brand, brand, since, now_ts)
-                ).fetchall()
+                clauses.append("LOWER(COALESCE(device_type, '')) NOT IN ('meter', 'smart_meter', 'leak_sensor', 'valve')")
+            where_dev = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            dev_rows = c.execute(
+                f"SELECT device_sn, device_type FROM devices{where_dev}",
+                dev_params,
+            ).fetchall()
+            if not dev_rows:
+                return []
+            sns = [r[0] for r in dev_rows]
+            therm_sns = [r[0] for r in dev_rows if r[1] == "thermostat"]
+            ph = ",".join("?" * len(sns))
+            if therm_sns:
+                t_ph = ",".join("?" * len(therm_sns))
+                is_therm_sql = f"device_sn IN ({t_ph})"
+                not_therm_sql = f"device_sn NOT IN ({t_ph})"
+                q_params: list[Any] = [
+                    bucket_s, bucket_s,
+                    *therm_sns, *therm_sns, *therm_sns, *therm_sns, *therm_sns,
+                    *sns, since, now_ts,
+                ]
+            else:
+                is_therm_sql = "0"
+                not_therm_sql = "1"
+                q_params = [bucket_s, bucket_s, *sns, since, now_ts]
+            rows = c.execute(
+                f"""SELECT (bucket / ?) * ? AS b,
+                           SUM(output_wh) AS out_wh,
+                           SUM(last_output_w) AS out_w,
+                           AVG(CASE WHEN {is_therm_sql} AND battery_temp_c IS NOT NULL THEN battery_temp_c ELSE NULL END) AS avg_temp_c,
+                           SUM(CASE WHEN {is_therm_sql} THEN output_wh ELSE 0 END) AS therm_wh,
+                           SUM(CASE WHEN {not_therm_sql} THEN output_wh ELSE 0 END) AS ctrl_wh,
+                           SUM(CASE WHEN {is_therm_sql} THEN last_output_w ELSE 0 END) AS therm_last_w,
+                           SUM(CASE WHEN {not_therm_sql} THEN last_output_w ELSE 0 END) AS ctrl_last_w,
+                           COUNT(DISTINCT device_sn) AS dev_count
+                    FROM samples
+                    WHERE device_sn IN ({ph})
+                      AND bucket >= ? AND bucket <= ?
+                    GROUP BY b
+                    ORDER BY b ASC""",
+                q_params,
+            ).fetchall()
 
         out = []
         for r in rows:
@@ -1559,7 +1747,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
     def get_capacity_override(self, device_sn: str) -> int | None:
         if not device_sn:
             return None
-        with self._conn() as c:
+        with self._read_conn() as c:
             row = c.execute(
                 "SELECT capacity_wh_override FROM devices WHERE device_sn = ?",
                 (device_sn,),
@@ -1580,55 +1768,223 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                 return False
             if not 500 <= capacity_wh <= 200_000:
                 return False
-        with self._conn() as c:
+        with self._internal_conn() as c:
             c.execute(
                 "UPDATE devices SET capacity_wh_override = ? WHERE device_sn = ?",
                 (capacity_wh, device_sn),
             )
         return True
 
+    def today_output_wh(self, device_sn: str) -> float:
+        """Return today's output_wh for a device (15s TTL cache, invalidated on writes)."""
+        if not device_sn:
+            return 0.0
+        now = int(time.time())
+        today_since = _start_of_day(now)
+        mono = time.monotonic()
+        with self._cache_lock:
+            cached = self._today_wh_cache.get(device_sn)
+            if cached and cached[1] == today_since and (mono - cached[0]) < 15.0:
+                return cached[2]
+        with self._read_conn() as c:
+            r = c.execute(
+                "SELECT COALESCE(SUM(output_wh), 0.0) FROM samples WHERE device_sn = ? AND bucket >= ?",
+                (device_sn, today_since),
+            ).fetchone()
+        val = float(r[0] or 0.0)
+        with self._cache_lock:
+            self._today_wh_cache[device_sn] = (mono, today_since, val)
+        return val
+
+    def today_output_wh_map(self, device_sns: list[str]) -> dict[str, float]:
+        """Batch fetch today's output_wh for multiple devices on a single read connection."""
+        if not device_sns:
+            return {}
+        now = int(time.time())
+        today_since = _start_of_day(now)
+        mono = time.monotonic()
+        out: dict[str, float] = {}
+        missing: list[str] = []
+        with self._cache_lock:
+            for sn in device_sns:
+                if not sn:
+                    continue
+                cached = self._today_wh_cache.get(sn)
+                if cached and cached[1] == today_since and (mono - cached[0]) < 15.0:
+                    out[sn] = cached[2]
+                else:
+                    missing.append(sn)
+        if missing:
+            fetched: dict[str, float] = {}
+            with self._read_conn() as c:
+                for sn in missing:
+                    r = c.execute(
+                        "SELECT COALESCE(SUM(output_wh), 0.0) FROM samples WHERE device_sn = ? AND bucket >= ?",
+                        (sn, today_since),
+                    ).fetchone()
+                    val = float(r[0] or 0.0)
+                    fetched[sn] = val
+                    out[sn] = val
+            with self._cache_lock:
+                for sn, val in fetched.items():
+                    self._today_wh_cache[sn] = (mono, today_since, val)
+        return out
+
     def totals(self, device_sn: str) -> DeviceTotals:
         """Lifetime + windowed totals for a single device."""
         now = int(time.time())
-        windows = {
-            "today": _start_of_day(now),
-            "last_7d": now - 7 * 86400,
-            "last_30d": now - 30 * 86400,
-        }
-        with self._conn() as c:
-            out: dict[str, Any] = {"device_sn": device_sn}
-            # Lifetime
-            r = c.execute(
-                "SELECT COALESCE(SUM(input_wh),0), COALESCE(SUM(output_wh),0), "
-                "COALESCE(SUM(solar_wh),0), "
-                "COALESCE(SUM(solar_charge_diverted_wh),0), "
-                "COALESCE(SUM(ac_input_wh),0) "
-                "FROM samples WHERE device_sn = ?", (device_sn,)
-            ).fetchone()
-            out["lifetime"] = {"input_wh": r[0], "output_wh": r[1],
-                               "solar_wh": r[2],
-                               "solar_charge_diverted_wh": r[3],
-                               "ac_input_wh": r[4]}
-            # Windows
-            for label, since in windows.items():
-                r = c.execute(
+        today_since = _start_of_day(now)
+        s7 = now - 7 * 86400
+        s30 = now - 30 * 86400
+        b7 = ((s7 + 59) // 60) * 60
+        b30 = ((s30 + 59) // 60) * 60
+        mono = time.monotonic()
+
+        with self._cache_lock:
+            cached_ttl = self._totals_ttl_cache.get(device_sn)
+            if (
+                cached_ttl
+                and cached_ttl[1] == today_since
+                and (mono - cached_ttl[0]) < 5.0
+                and cached_ttl[2]["last_7d"]["since"] == s7
+                and cached_ttl[2]["last_30d"]["since"] == s30
+            ):
+                return cached_ttl[2]
+            pre_life_entry = self._pre_today_totals_cache.get(device_sn)
+            pre_life = pre_life_entry[1] if (pre_life_entry and pre_life_entry[0] == today_since) else None
+            win_entry = self._window_pre_cache.get((device_sn, today_since, b7, b30))
+
+        with self._read_conn() as c:
+            if pre_life is None:
+                r_life = c.execute(
                     "SELECT COALESCE(SUM(input_wh),0), COALESCE(SUM(output_wh),0), "
-                    "COALESCE(SUM(solar_wh),0), "
-                    "COALESCE(SUM(solar_charge_diverted_wh),0), "
+                    "COALESCE(SUM(solar_wh),0), COALESCE(SUM(solar_charge_diverted_wh),0), "
                     "COALESCE(SUM(ac_input_wh),0) "
-                    "FROM samples WHERE device_sn = ? AND bucket >= ?",
-                    (device_sn, since),
+                    "FROM samples WHERE device_sn = ? AND bucket < ?",
+                    (device_sn, today_since),
                 ).fetchone()
-                out[label] = {"input_wh": r[0], "output_wh": r[1],
-                              "solar_wh": r[2],
-                              "solar_charge_diverted_wh": r[3],
-                              "ac_input_wh": r[4],
-                              "since": since}
+                pre_life = (float(r_life[0]), float(r_life[1]), float(r_life[2]), float(r_life[3]), float(r_life[4]))
+
+            if win_entry is None:
+                r_win = c.execute(
+                    "SELECT "
+                    "COALESCE(SUM(CASE WHEN bucket >= ? THEN input_wh ELSE 0 END),0), "
+                    "COALESCE(SUM(CASE WHEN bucket >= ? THEN output_wh ELSE 0 END),0), "
+                    "COALESCE(SUM(CASE WHEN bucket >= ? THEN solar_wh ELSE 0 END),0), "
+                    "COALESCE(SUM(CASE WHEN bucket >= ? THEN solar_charge_diverted_wh ELSE 0 END),0), "
+                    "COALESCE(SUM(CASE WHEN bucket >= ? THEN ac_input_wh ELSE 0 END),0), "
+                    "COALESCE(SUM(input_wh),0), COALESCE(SUM(output_wh),0), "
+                    "COALESCE(SUM(solar_wh),0), COALESCE(SUM(solar_charge_diverted_wh),0), "
+                    "COALESCE(SUM(ac_input_wh),0) "
+                    "FROM samples WHERE device_sn = ? AND bucket >= ? AND bucket < ?",
+                    (b7, b7, b7, b7, b7, device_sn, b30, today_since),
+                ).fetchone()
+                pre_7d = (float(r_win[0]), float(r_win[1]), float(r_win[2]), float(r_win[3]), float(r_win[4]))
+                pre_30d = (float(r_win[5]), float(r_win[6]), float(r_win[7]), float(r_win[8]), float(r_win[9]))
+                win_entry = (pre_7d, pre_30d)
+            else:
+                pre_7d, pre_30d = win_entry
+
+            r_today = c.execute(
+                "SELECT COALESCE(SUM(input_wh),0), COALESCE(SUM(output_wh),0), "
+                "COALESCE(SUM(solar_wh),0), COALESCE(SUM(solar_charge_diverted_wh),0), "
+                "COALESCE(SUM(ac_input_wh),0) "
+                "FROM samples WHERE device_sn = ? AND bucket >= ?",
+                (device_sn, today_since),
+            ).fetchone()
+            tod = (float(r_today[0]), float(r_today[1]), float(r_today[2]), float(r_today[3]), float(r_today[4]))
+
+        def _mk(vals: tuple[float, float, float, float, float], since: int | None = None) -> dict[str, Any]:
+            d: dict[str, Any] = {
+                "input_wh": vals[0],
+                "output_wh": vals[1],
+                "solar_wh": vals[2],
+                "solar_charge_diverted_wh": vals[3],
+                "ac_input_wh": vals[4],
+            }
+            if since is not None:
+                d["since"] = since
+            return d
+
+        out: dict[str, Any] = {
+            "device_sn": device_sn,
+            "lifetime": _mk(tuple(pre_life[i] + tod[i] for i in range(5))),  # type: ignore[arg-type]
+            "today": _mk(tod, today_since),
+            "last_7d": _mk(tuple(pre_7d[i] + tod[i] for i in range(5)), s7),  # type: ignore[arg-type]
+            "last_30d": _mk(tuple(pre_30d[i] + tod[i] for i in range(5)), s30),  # type: ignore[arg-type]
+        }
+        with self._cache_lock:
+            self._pre_today_totals_cache[device_sn] = (today_since, pre_life)
+            self._window_pre_cache[(device_sn, today_since, b7, b30)] = win_entry
+            if len(self._window_pre_cache) > 512:
+                for k in list(self._window_pre_cache.keys())[:256]:
+                    if k[1] != today_since or k[2] != b7:
+                        self._window_pre_cache.pop(k, None)
+            self._totals_ttl_cache[device_sn] = (mono, today_since, out)  # type: ignore[assignment]
         return out  # type: ignore[return-value]
 
+    def _warm_pre_today_totals_all(self, today_since: int, b7: int, b30: int, device_sns: list[str]) -> None:
+        """Populate pre-today totals for all devices in a single GROUP BY scan."""
+        with self._read_conn() as c:
+            rows = c.execute(
+                """SELECT device_sn,
+                          COALESCE(SUM(input_wh),0), COALESCE(SUM(output_wh),0),
+                          COALESCE(SUM(solar_wh),0), COALESCE(SUM(solar_charge_diverted_wh),0),
+                          COALESCE(SUM(ac_input_wh),0),
+                          COALESCE(SUM(CASE WHEN bucket >= ? THEN input_wh ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN bucket >= ? THEN output_wh ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN bucket >= ? THEN solar_wh ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN bucket >= ? THEN solar_charge_diverted_wh ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN bucket >= ? THEN ac_input_wh ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN bucket >= ? THEN input_wh ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN bucket >= ? THEN output_wh ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN bucket >= ? THEN solar_wh ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN bucket >= ? THEN solar_charge_diverted_wh ELSE 0 END),0),
+                          COALESCE(SUM(CASE WHEN bucket >= ? THEN ac_input_wh ELSE 0 END),0)
+                   FROM samples WHERE bucket < ? GROUP BY device_sn""",
+                (b7,) * 5 + (b30,) * 5 + (today_since,),
+            ).fetchall()
+        seen: set[str] = set()
+        zero5 = (0.0, 0.0, 0.0, 0.0, 0.0)
+        with self._cache_lock:
+            for r in rows:
+                sn = r[0]
+                seen.add(sn)
+                pre_life = (float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]))
+                pre_7d = (float(r[6]), float(r[7]), float(r[8]), float(r[9]), float(r[10]))
+                pre_30d = (float(r[11]), float(r[12]), float(r[13]), float(r[14]), float(r[15]))
+                self._pre_today_totals_cache[sn] = (today_since, pre_life)
+                self._window_pre_cache[(sn, today_since, b7, b30)] = (pre_7d, pre_30d)
+            for sn in device_sns:
+                if sn not in seen:
+                    self._pre_today_totals_cache.setdefault(sn, (today_since, zero5))
+                    self._window_pre_cache.setdefault((sn, today_since, b7, b30), (zero5, zero5))
+
     def all_totals(self) -> list[dict]:
-        return [self.totals(d["device_sn"]) | {"name": d["name"]}
-                for d in self.list_devices()]
+        mono = time.monotonic()
+        with self._cache_lock:
+            cached = self._all_totals_cache
+            if cached and (mono - cached[0]) < 15.0:
+                return cached[1]
+        devs = self.list_devices()
+        now = int(time.time())
+        today_since = _start_of_day(now)
+        b7 = (((now - 7 * 86400) + 59) // 60) * 60
+        b30 = (((now - 30 * 86400) + 59) // 60) * 60
+        with self._cache_lock:
+            missing_cnt = sum(
+                1 for d in devs
+                if (
+                    self._pre_today_totals_cache.get(d["device_sn"], (None,))[0] != today_since
+                    or (d["device_sn"], today_since, b7, b30) not in self._window_pre_cache
+                )
+            )
+        if missing_cnt > 4:
+            self._warm_pre_today_totals_all(today_since, b7, b30, [d["device_sn"] for d in devs])
+        res = [self.totals(d["device_sn"]) | {"name": d["name"]} for d in devs]
+        with self._cache_lock:
+            self._all_totals_cache = (time.monotonic(), res)
+        return res
 
     def daily_rollup(self, device_sn: str, days: int = 90,
                      tz_offset_s: int = 0) -> list[dict]:
@@ -1645,7 +2001,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         the payload compact over 365 rows). MIN/MAX of last_battery_pct
         ignore NULLs naturally in SQLite; all-NULL days return None."""
         since = int(time.time()) - int(days) * 86400
-        with self._conn() as c:
+        with self._read_conn() as c:
             rows = c.execute(
                 """SELECT date(bucket + ?, 'unixepoch') AS d,
                           COALESCE(SUM(solar_wh), 0) AS sol_wh,
@@ -1722,7 +2078,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         ]
         if not prepared:
             return 0
-        with self._conn() as c:
+        with self._internal_conn() as c:
             c.executemany(
                 """INSERT OR IGNORE INTO weather_observations
                        (ts, ghi_w_m2, cloud_cover_pct)
@@ -1735,7 +2091,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                                   limit: int = 24 * 30) -> list[dict]:
         """Past hourly weather observations, oldest first. since_ts=0
         returns everything stored."""
-        with self._conn() as c:
+        with self._read_conn() as c:
             rows = c.execute(
                 """SELECT ts, ghi_w_m2, cloud_cover_pct
                      FROM weather_observations
@@ -1758,7 +2114,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         genuine full charge. Bounded lookback keeps the scan cheap on
         the (device_sn, bucket) index."""
         since = int(time.time()) - int(lookback_days) * 86400
-        with self._conn() as c:
+        with self._read_conn() as c:
             r = c.execute(
                 """SELECT MAX(bucket) FROM samples
                     WHERE device_sn = ? AND bucket >= ?
@@ -1779,7 +2135,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
              int(fetched_at))
             for r in rows if r.get("ts")
         ]
-        with self._conn() as c:
+        with self._internal_conn() as c:
             c.execute("DELETE FROM weather_forecast")
             if prepared:
                 c.executemany(
@@ -1793,7 +2149,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
     def get_weather_forecast(self, since_ts: int = 0) -> tuple[list[dict], int]:
         """Return (rows, fetched_at) for the stored forecast at ts >= since_ts,
         oldest first. fetched_at is 0 when the table is empty."""
-        with self._conn() as c:
+        with self._read_conn() as c:
             rows = c.execute(
                 """SELECT ts, ghi_w_m2, cloud_cover_pct, fetched_at
                      FROM weather_forecast
@@ -1833,7 +2189,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
             ))
         if not prepared:
             return 0
-        with self._conn() as c:
+        with self._internal_conn() as c:
             c.executemany(
                 """INSERT OR REPLACE INTO battery_packs
                        (ts, parent_sn, pack_sn, device_order,
@@ -1855,7 +2211,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         if not parent_sn:
             return {"n_pack_snapshots": 0, "distinct_packs_seen": 0,
                     "distinct_orders_seen": 0, "latest_ts": None}
-        with self._conn() as c:
+        with self._read_conn() as c:
             row = c.execute(
                 """SELECT COUNT(*) AS n,
                           COUNT(DISTINCT pack_sn) AS d_packs,
@@ -1877,7 +2233,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         rows ordered by device_order so the UI renders them in app order."""
         if not parent_sn:
             return []
-        with self._conn() as c:
+        with self._read_conn() as c:
             latest_ts_row = c.execute(
                 "SELECT MAX(ts) FROM battery_packs WHERE parent_sn = ?",
                 (parent_sn,),
@@ -1913,7 +2269,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         if not device_sn or not local_date:
             return
         now = int(time.time())
-        with self._conn() as c:
+        with self._internal_conn() as c:
             existing = c.execute(
                 """SELECT sunset_ts, sunrise_ts,
                           predicted_sunset_soc_pct, actual_sunset_soc_pct,
@@ -1990,7 +2346,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
             datetime.now(timezone.utc) - timedelta(days=days)
         ).strftime("%Y-%m-%d")
         now = int(time.time())
-        with self._conn() as c:
+        with self._read_conn() as c:
             rows = c.execute(
                 """SELECT date, sunset_ts, sunrise_ts,
                           actual_sunset_soc_pct, actual_sunrise_soc_pct
@@ -2047,7 +2403,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         cutoff_date = (
             datetime.now(timezone.utc) - timedelta(days=days)
         ).strftime("%Y-%m-%d")
-        with self._conn() as c:
+        with self._read_conn() as c:
             rows = c.execute(
                 """SELECT date, sunset_ts, sunrise_ts,
                           predicted_sunset_soc_pct, actual_sunset_soc_pct,
@@ -2078,7 +2434,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         Most callers should use `system_soc_at()` instead so the actual
         matches the predicted (which is system-weighted). Kept as a
         primitive: `system_soc_at()` calls it internally."""
-        with self._conn() as c:
+        with self._read_conn() as c:
             row = c.execute(
                 """SELECT AVG(last_battery_pct)
                      FROM samples
@@ -2104,7 +2460,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
             return None
         if not (main_capacity_wh and pack_capacity_wh):
             return main_soc
-        with self._conn() as c:
+        with self._read_conn() as c:
             pack_rows = c.execute(
                 """SELECT ts, soc_pct FROM battery_packs
                     WHERE parent_sn = ?
@@ -2133,7 +2489,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         always start as `pending`; the user (or an expiry sweeper) flips
         them to applied/dismissed."""
         import json as _json
-        with self._conn() as c:
+        with self._internal_conn() as c:
             cur = c.execute(
                 """INSERT INTO algorithm_suggestions
                        (created_at, device_sn, kind, target,
@@ -2164,7 +2520,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
             params.append(status)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         params.append(limit)
-        with self._conn() as c:
+        with self._read_conn() as c:
             rows = c.execute(
                 f"""SELECT id, created_at, device_sn, kind, target,
                           current_value, proposed_value, reasoning,
@@ -2199,7 +2555,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
 
     def update_suggestion_status(self, suggestion_id: int, status: str,
                                  decided_by: str = "user") -> bool:
-        with self._conn() as c:
+        with self._internal_conn() as c:
             cur = c.execute(
                 """UPDATE algorithm_suggestions
                       SET status = ?, decided_at = ?, decided_by = ?
@@ -2212,7 +2568,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                       target: str, old_value: Any, new_value: Any,
                       reasoning: str | None = None) -> int:
         import json as _json
-        with self._conn() as c:
+        with self._internal_conn() as c:
             cur = c.execute(
                 """INSERT INTO algorithm_changes
                        (suggestion_id, applied_at, device_sn, target,
@@ -2234,7 +2590,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
             where = " WHERE (device_sn = ? OR device_sn IS NULL)"
             params.append(device_sn)
         params.append(limit)
-        with self._conn() as c:
+        with self._read_conn() as c:
             rows = c.execute(
                 f"""SELECT id, suggestion_id, applied_at, device_sn,
                           target, old_value, new_value, reasoning
@@ -2269,7 +2625,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         source wins on read."""
         if not device_sn or not key:
             return
-        with self._conn() as c:
+        with self._internal_conn() as c:
             c.execute(
                 """INSERT INTO device_params
                        (device_sn, key, value, source, n_samples,
@@ -2291,7 +2647,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
     def get_device_param(self, device_sn: str, key: str) -> dict | None:
         if not device_sn or not key:
             return None
-        with self._conn() as c:
+        with self._read_conn() as c:
             row = c.execute(
                 """SELECT value, source, n_samples, confidence, note, updated_at
                      FROM device_params
@@ -2306,7 +2662,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
     def list_device_params(self, device_sn: str) -> list[dict]:
         if not device_sn:
             return []
-        with self._conn() as c:
+        with self._read_conn() as c:
             rows = c.execute(
                 """SELECT key, value, source, n_samples, confidence,
                           note, updated_at
@@ -2323,7 +2679,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         """Remove a stored param so the resolver falls through to the
         next ladder step. Used when the user clicks 'reset to auto-fit'
         after a manual override."""
-        with self._conn() as c:
+        with self._internal_conn() as c:
             c.execute(
                 "DELETE FROM device_params WHERE device_sn = ? AND key = ?",
                 (device_sn, key),
@@ -2333,7 +2689,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         """Auto-dismiss pending suggestions older than max_age_s. Run
         from the daily review job so stale advice doesn't pile up."""
         cutoff = int(time.time()) - max_age_s
-        with self._conn() as c:
+        with self._internal_conn() as c:
             cur = c.execute(
                 """UPDATE algorithm_suggestions
                       SET status = 'dismissed', decided_at = ?, decided_by = 'auto-expired'
@@ -2345,7 +2701,10 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
     def history(self, device_sn: str, hours: int = 24,
                 bucket_s: int = 600,
                 main_capacity_wh: int | None = None,
-                pack_capacity_wh: int | None = None) -> list[dict]:
+                pack_capacity_wh: int | None = None,
+                *,
+                include_state_json: bool = True,
+                include_solar_decisions: bool = True) -> list[dict]:
         """Time-bucketed history. bucket_s controls aggregation granularity:
            600 (10min) for 24h view, 3600 (1h) for 7d, 86400 (1d) for 30d.
 
@@ -2366,9 +2725,10 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         now_ts = int(time.time())
         since = now_ts - hours * 3600
         bucket_s = max(BUCKET_S, int(bucket_s))
-        with self._conn() as c:
+        state_col = "MAX(state_json) AS state_json" if include_state_json else "NULL AS state_json"
+        with self._read_conn() as c:
             rows = c.execute(
-                """SELECT (bucket / ?) * ? AS b,
+                f"""SELECT (bucket / ?) * ? AS b,
                            SUM(input_wh) AS in_wh,
                            SUM(output_wh) AS out_wh,
                            SUM(solar_wh) AS sol_wh,
@@ -2382,7 +2742,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                            AVG(battery_temp_c) AS temp_c,
                            AVG(outdoor_temp_c) AS outdoor_temp_c,
                            MAX(equipment_status) AS equipment_status,
-                           MAX(state_json) AS state_json,
+                           {state_col},
                            SUM(metered_wh) AS metered_wh,
                            AVG(metered_w) AS metered_w
                     FROM samples
@@ -2409,29 +2769,22 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                 for ts, soc in pack_rows:
                     packs_by_ts.setdefault(int(ts), []).append(float(soc))
                 ts_sorted = sorted(packs_by_ts)
-            # Per-bucket fraction of time the solar-charge plug was ON,
-            # from the controller's decision log. This is the RELIABLE
-            # diversion signal — emeter-independent — used by the
-            # forecaster's load-profile fit to net the EV charge out of
-            # learned demand (the configured EP10 is a non-emeter plug
-            # that records solar_charge_diverted_wh=0 even while the car
-            # draws ~car_load_w, which otherwise poisons the profile and
-            # drives the forecast to 0% SOC). plug_state_before is
-            # snapshotted each evaluate tick (~30s), so on/total
-            # approximates the on-fraction within the bucket. Absent
-            # (None) when no decision covered the bucket — fit falls back.
-            plug_on_rows = c.execute(
-                """SELECT (decided_at / ?) * ? AS b,
-                          SUM(CASE WHEN plug_state_before = 'on'
-                                   THEN 1 ELSE 0 END) AS on_n,
-                          COUNT(*) AS tot_n
-                   FROM solar_charge_decisions
-                   WHERE device_sn = ? AND decided_at >= ?
-                   GROUP BY b""",
-                (bucket_s, bucket_s, device_sn, since),
-            ).fetchall()
-            plug_on_frac = {int(b): on_n / tot_n
-                            for b, on_n, tot_n in plug_on_rows if tot_n}
+            plug_on_frac: dict[int, float] = {}
+            if include_solar_decisions:
+                # Per-bucket fraction of time the solar-charge plug was ON,
+                # from the controller's decision log.
+                plug_on_rows = c.execute(
+                    """SELECT (decided_at / ?) * ? AS b,
+                              SUM(CASE WHEN plug_state_before = 'on'
+                                       THEN 1 ELSE 0 END) AS on_n,
+                              COUNT(*) AS tot_n
+                       FROM solar_charge_decisions
+                       WHERE device_sn = ? AND decided_at >= ?
+                       GROUP BY b""",
+                    (bucket_s, bucket_s, device_sn, since),
+                ).fetchall()
+                plug_on_frac = {int(b): on_n / tot_n
+                                for b, on_n, tot_n in plug_on_rows if tot_n}
         out = []
         for r in rows:
             # solar_charge_diverted_wh is GROSS output that was intentionally

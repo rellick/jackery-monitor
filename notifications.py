@@ -16,6 +16,7 @@ import logging
 import os
 import smtplib
 import ssl
+import threading
 import time
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -31,6 +32,8 @@ PATH = os.environ.get("JACKERY_NOTIFICATIONS_FILE", "/data/notifications.json")
 # In-memory timestamp tracker for alert keys to enforce cooldowns:
 # alert_key -> last_sent_timestamp (epoch seconds)
 _LAST_ALERT_TS: dict[str, float] = {}
+_CFG_LOCK = threading.Lock()
+_CFG_CACHE: tuple[str, int, int, dict[str, Any]] | None = None
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "enabled": False,
@@ -64,32 +67,52 @@ def load_config() -> dict[str, Any]:
     Return full configuration dict including decrypted password.
     Falls back to defaults for any missing keys.
     """
-    cfg = dict(DEFAULT_CONFIG)
-    try:
-        with open(PATH, encoding="utf-8") as f:
-            blob = json.load(f)
-    except FileNotFoundError:
-        return cfg
-    except Exception as e:
-        log.warning("Notifications config file %s unreadable: %s", PATH, e)
-        return cfg
+    global _CFG_CACHE
+    path = PATH
+    with _CFG_LOCK:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            _CFG_CACHE = None
+            return dict(DEFAULT_CONFIG)
+        except Exception as e:
+            _CFG_CACHE = None
+            log.warning("Notifications config file %s unreadable: %s", path, e)
+            return dict(DEFAULT_CONFIG)
 
-    if not isinstance(blob, dict) or "ct" not in blob:
+        cached = _CFG_CACHE
+        if cached and cached[0] == path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return dict(cached[3])
+
+        cfg = dict(DEFAULT_CONFIG)
+        try:
+            with open(path, encoding="utf-8") as f:
+                blob = json.load(f)
+        except FileNotFoundError:
+            _CFG_CACHE = None
+            return cfg
+        except Exception as e:
+            log.warning("Notifications config file %s unreadable: %s", path, e)
+            return cfg
+
+        if not isinstance(blob, dict) or "ct" not in blob:
+            return cfg
+
+        pt = crypto_util.decrypt(blob)
+        if pt is None:
+            log.error("Failed to decrypt notifications config")
+            return cfg
+
+        try:
+            data = json.loads(pt.decode("utf-8"))
+            if isinstance(data, dict):
+                cfg.update(data)
+        except Exception as e:
+            log.error("Invalid JSON in decrypted notifications config: %s", e)
+            return cfg
+
+        _CFG_CACHE = (path, st.st_mtime_ns, st.st_size, dict(cfg))
         return cfg
-
-    pt = crypto_util.decrypt(blob)
-    if pt is None:
-        log.error("Failed to decrypt notifications config")
-        return cfg
-
-    try:
-        data = json.loads(pt.decode("utf-8"))
-        if isinstance(data, dict):
-            cfg.update(data)
-    except Exception as e:
-        log.error("Invalid JSON in decrypted notifications config: %s", e)
-
-    return cfg
 
 
 def get_public_config() -> dict[str, Any]:
@@ -138,6 +161,7 @@ def save_config(new_cfg: dict[str, Any]) -> bool:
     merged["cooldown_minutes"] = max(1, int(merged.get("cooldown_minutes", 60)))
 
     try:
+        global _CFG_CACHE
         payload = json.dumps(merged).encode("utf-8")
         blob = crypto_util.encrypt(payload)
         os.makedirs(os.path.dirname(PATH) or ".", exist_ok=True)
@@ -149,6 +173,12 @@ def save_config(new_cfg: dict[str, Any]) -> bool:
         except Exception:
             pass
         os.replace(tmp, PATH)
+        with _CFG_LOCK:
+            try:
+                st = os.stat(PATH)
+                _CFG_CACHE = (PATH, st.st_mtime_ns, st.st_size, dict(merged))
+            except OSError:
+                _CFG_CACHE = None
         log.info("Saved notifications configuration (enabled=%s, host=%s)", merged["enabled"], merged["smtp_host"])
         return True
     except Exception as e:
@@ -158,6 +188,9 @@ def save_config(new_cfg: dict[str, Any]) -> bool:
 
 def clear_config() -> bool:
     """Remove notifications configuration file."""
+    global _CFG_CACHE
+    with _CFG_LOCK:
+        _CFG_CACHE = None
     try:
         os.remove(PATH)
         return True

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 from typing import Any
 
 import crypto_util
@@ -21,6 +22,8 @@ PATH = os.environ.get("JACKERY_AIRTHINGS_CREDS_FILE", "/data/airthings-creds.jso
 DEVICE_LOCS_PATH = os.environ.get(
     "JACKERY_AIRTHINGS_DEVICE_LOCS_FILE", "/data/airthings-device-locations.json"
 )
+_DEV_LOCS_LOCK = threading.Lock()
+_DEV_LOCS_CACHE: tuple[str, int, int, dict[str, str]] | None = None
 
 
 def has_credentials(location_id: str | None = None) -> bool:
@@ -156,24 +159,42 @@ def clear(location_id: str | None = None) -> bool:
 
 def load_device_locations() -> dict[str, str]:
     """Return per-device location_id override mapping {device_id: location_id}."""
-    try:
-        with open(DEVICE_LOCS_PATH) as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            return {
-                str(k).strip(): str(v).strip().lower()
-                for k, v in data.items()
-                if k and v
-            }
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        log.warning("airthings device locations file unreadable: %s", e)
-    return {}
+    global _DEV_LOCS_CACHE
+    path = DEVICE_LOCS_PATH
+    with _DEV_LOCS_LOCK:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            _DEV_LOCS_CACHE = None
+            return {}
+        except Exception as e:
+            _DEV_LOCS_CACHE = None
+            log.warning("airthings device locations file unreadable: %s", e)
+            return {}
+        cached = _DEV_LOCS_CACHE
+        if cached and cached[0] == path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return dict(cached[3])
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                out = {
+                    str(k).strip(): str(v).strip().lower()
+                    for k, v in data.items()
+                    if k and v
+                }
+                _DEV_LOCS_CACHE = (path, st.st_mtime_ns, st.st_size, dict(out))
+                return out
+        except FileNotFoundError:
+            _DEV_LOCS_CACHE = None
+        except Exception as e:
+            log.warning("airthings device locations file unreadable: %s", e)
+        return {}
 
 
 def save_device_location(device_id: str, location_id: str) -> bool:
     """Save location override ('maison' or 'chalet') for a specific Airthings device."""
+    global _DEV_LOCS_CACHE
     dev_id = str(device_id or "").strip()
     if dev_id.startswith("airthings_"):
         dev_id = dev_id[len("airthings_"):]
@@ -182,12 +203,19 @@ def save_device_location(device_id: str, location_id: str) -> bool:
         return False
     current = load_device_locations()
     current[dev_id] = loc_id
+    path = DEVICE_LOCS_PATH
     try:
-        os.makedirs(os.path.dirname(DEVICE_LOCS_PATH) or ".", exist_ok=True)
-        tmp = DEVICE_LOCS_PATH + ".tmp"
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(current, f)
-        os.replace(tmp, DEVICE_LOCS_PATH)
+        os.replace(tmp, path)
+        with _DEV_LOCS_LOCK:
+            try:
+                st = os.stat(path)
+                _DEV_LOCS_CACHE = (path, st.st_mtime_ns, st.st_size, dict(current))
+            except OSError:
+                _DEV_LOCS_CACHE = None
         return True
     except Exception as e:
         log.error("failed to save airthings device location: %s", e)

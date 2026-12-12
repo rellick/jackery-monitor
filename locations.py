@@ -12,6 +12,7 @@ Stores locations at /data/locations.json. Each location maps:
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ log = logging.getLogger("locations")
 LOCATIONS_PATH = os.environ.get("JACKERY_LOCATIONS_FILE", "/data/locations.json")
 
 _lock = threading.Lock()
+_LOCS_CACHE: tuple[str, int, int, list[dict[str, Any]]] | None = None
 
 DEFAULT_LOCATIONS: list[dict[str, Any]] = [
     {
@@ -91,17 +93,28 @@ def _enrich_defaults(loc: dict[str, Any]) -> dict[str, Any]:
 
 
 def _load_raw() -> list[dict[str, Any]]:
+    global _LOCS_CACHE
+    path = LOCATIONS_PATH
     try:
-        with open(LOCATIONS_PATH) as f:
+        st = os.stat(path)
+        cached = _LOCS_CACHE
+        if cached and cached[0] == path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return copy.deepcopy(cached[3])
+        with open(path) as f:
             data = json.load(f)
+        out: list[dict[str, Any]] | None = None
         if isinstance(data, dict) and "locations" in data:
-            return [_enrich_defaults(l) for l in data["locations"] if isinstance(l, dict)]
-        if isinstance(data, list):
-            return [_enrich_defaults(l) for l in data if isinstance(l, dict)]
+            out = [_enrich_defaults(l) for l in data["locations"] if isinstance(l, dict)]
+        elif isinstance(data, list):
+            out = [_enrich_defaults(l) for l in data if isinstance(l, dict)]
+        if out is not None:
+            _LOCS_CACHE = (path, st.st_mtime_ns, st.st_size, out)
+            return copy.deepcopy(out)
     except FileNotFoundError:
-        pass
+        _LOCS_CACHE = None
     except Exception as e:
-        log.warning("locations file %s unreadable: %s; using defaults", LOCATIONS_PATH, e)
+        _LOCS_CACHE = None
+        log.warning("locations file %s unreadable: %s; using defaults", path, e)
     return [_enrich_defaults(loc) for loc in DEFAULT_LOCATIONS]
 
 
@@ -131,13 +144,22 @@ def get_default_location() -> dict[str, Any]:
 
 def save_locations(locations: list[dict[str, Any]]) -> bool:
     """Persist the locations list to disk atomically."""
+    global _LOCS_CACHE
+    path = LOCATIONS_PATH
     with _lock:
+        _LOCS_CACHE = None
         try:
-            os.makedirs(os.path.dirname(LOCATIONS_PATH) or ".", exist_ok=True)
-            tmp = LOCATIONS_PATH + ".tmp"
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            tmp = path + ".tmp"
             with open(tmp, "w") as f:
                 json.dump({"locations": locations}, f, indent=2)
-            os.replace(tmp, LOCATIONS_PATH)
+            os.replace(tmp, path)
+            try:
+                st = os.stat(path)
+                enriched = [_enrich_defaults(l) for l in locations if isinstance(l, dict)]
+                _LOCS_CACHE = (path, st.st_mtime_ns, st.st_size, enriched)
+            except OSError:
+                _LOCS_CACHE = None
             return True
         except Exception as e:
             log.error("failed to save locations: %s", e)

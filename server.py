@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -1119,6 +1120,19 @@ async def broadcast(message: dict[str, Any]) -> None:
         state.ws_clients.pop(ws, None)
 
 
+_broadcast_task: asyncio.Task | None = None
+_pending_broadcast_type: str = "telemetry"
+
+
+def _serialize_for_broadcast(view_id: str | None, include_full_history: bool) -> dict[str, Any]:
+    if include_full_history:
+        return serialize_status(view_device_id=view_id)
+    try:
+        return serialize_status(view_device_id=view_id, include_full_history=False)
+    except TypeError:
+        return serialize_status(view_device_id=view_id)
+
+
 async def broadcast_status(message_type: str = "status") -> None:
     """Render `serialize_status` per unique view_device_id and fan out
     to the matching clients. Memoizes by view so we render once even
@@ -1127,6 +1141,7 @@ async def broadcast_status(message_type: str = "status") -> None:
     replay minutes/hours of buffered frames on tab return."""
     if not state.ws_clients:
         return
+    include_full = (message_type == "snapshot")
     rendered: dict[str | None, str] = {}
     dead: list[WebSocket] = []
     for ws, info in list(state.ws_clients.items()):
@@ -1134,9 +1149,10 @@ async def broadcast_status(message_type: str = "status") -> None:
             continue
         view_id = info.get("view_id")
         if view_id not in rendered:
+            data = await asyncio.to_thread(_serialize_for_broadcast, view_id, include_full)
             rendered[view_id] = json.dumps({
                 "type": message_type,
-                "data": serialize_status(view_device_id=view_id),
+                "data": data,
             })
         try:
             await ws.send_text(rendered[view_id])
@@ -1144,6 +1160,38 @@ async def broadcast_status(message_type: str = "status") -> None:
             dead.append(ws)
     for ws in dead:
         state.ws_clients.pop(ws, None)
+
+
+def schedule_broadcast_status(message_type: str = "telemetry", delay_s: float = 0.05) -> None:
+    """Coalesce rapid control/telemetry broadcasts without blocking request handlers."""
+    global _broadcast_task, _pending_broadcast_type
+    if not state.ws_clients:
+        return
+    if message_type == "snapshot" or (_pending_broadcast_type != "snapshot" and message_type == "status"):
+        _pending_broadcast_type = message_type
+    if _broadcast_task is not None and not _broadcast_task.done():
+        return
+
+    async def _runner() -> None:
+        global _broadcast_task, _pending_broadcast_type
+        try:
+            if delay_s > 0:
+                await asyncio.sleep(delay_s)
+            mtype = _pending_broadcast_type
+            _pending_broadcast_type = "telemetry"
+            await broadcast_status(mtype)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            log.debug("scheduled broadcast_status failed: %s", e)
+        finally:
+            if _broadcast_task is asyncio.current_task():
+                _broadcast_task = None
+
+    try:
+        _broadcast_task = asyncio.create_task(_runner())
+    except RuntimeError:
+        pass
 
 
 def _capacity_hints(device_sn: str | None) -> tuple[int | None, int | None]:
@@ -1295,6 +1343,23 @@ def _cost_plan_and_peaks(device_sn: str | None) -> tuple[dict[str, Any], list[tu
     return locations.plan_for_location(loc_id), _peak_events_for_location(loc_id)
 
 
+_SAVINGS_HIST_CACHE: dict[tuple[int, str, int], tuple[float, list[dict], list[dict]]] = {}
+_HILO_HIST_CACHE: dict[tuple[int, str, int], tuple[float, list[dict]]] = {}
+
+
+def _energy_history_light(energy_inst: Any, device_sn: str, *, hours: int, bucket_s: int) -> list[dict]:
+    try:
+        return energy_inst.history(
+            device_sn,
+            hours=hours,
+            bucket_s=bucket_s,
+            include_state_json=False,
+            include_solar_decisions=False,
+        )
+    except TypeError:
+        return energy_inst.history(device_sn, hours=hours, bucket_s=bucket_s)
+
+
 def _decorate_totals_with_savings(totals: dict, device_sn: str) -> dict:
     """Add today_savings + lifetime_savings + cost_plan to a totals dict.
 
@@ -1306,10 +1371,23 @@ def _decorate_totals_with_savings(totals: dict, device_sn: str) -> dict:
         loc = device_location.get() or {}
         tz_offset = int(loc.get("utc_offset_seconds") or 0)
         from energy_db import _start_of_day
-        today_since = _start_of_day(int(time.time()))
-        today_hist = [r for r in state.energy.history(device_sn, hours=24, bucket_s=3600)
-                      if (r.get("ts") or 0) >= today_since]
-        life_hist = state.energy.history(device_sn, hours=24 * 365, bucket_s=3600)
+        now_wall = int(time.time())
+        now_mono = time.monotonic()
+        today_since = _start_of_day(now_wall)
+        cache_key = (id(state.energy), str(device_sn), now_wall // 60)
+        cached = _SAVINGS_HIST_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < 60.0:
+            today_hist_base, life_hist_base = cached[1], cached[2]
+        else:
+            life_hist_base = _energy_history_light(
+                state.energy, device_sn, hours=24 * 365, bucket_s=3600
+            )
+            today_hist_base = [r for r in life_hist_base if (r.get("ts") or 0) >= today_since]
+            if len(_SAVINGS_HIST_CACHE) > 32:
+                _SAVINGS_HIST_CACHE.clear()
+            _SAVINGS_HIST_CACHE[cache_key] = (now_mono, today_hist_base, life_hist_base)
+        today_hist = list(today_hist_base)
+        life_hist = list(life_hist_base)
         # Tack on the in-progress sliver — covers grid/output activity
         # since the last DB record() call so the dashboard reflects
         # changes within ~2s instead of waiting for the next poll
@@ -1478,7 +1556,28 @@ def _next_server_ts() -> float:
     return now
 
 
-def serialize_status(view_device_id: str | None = None) -> dict[str, Any]:
+_HEAVY_RAW_KEYS = frozenset(("raw_state", "raw_vitals", "raw_cloud_status", "raw_samples"))
+
+
+def _strip_heavy_raw_fields(devs: list[dict]) -> list[dict]:
+    if not devs:
+        return devs
+    out: list[dict] = []
+    for d in devs:
+        if not isinstance(d, dict):
+            out.append(d)
+        elif any(k in d for k in _HEAVY_RAW_KEYS):
+            out.append({k: v for k, v in d.items() if k not in _HEAVY_RAW_KEYS})
+        else:
+            out.append(dict(d))
+    return out
+
+
+def serialize_status(
+    view_device_id: str | None = None,
+    *,
+    include_full_history: bool = True,
+) -> dict[str, Any]:
     """Build the WS/REST status payload.
 
     `view_device_id` is the per-browser cookie value indicating which
@@ -1594,7 +1693,12 @@ def serialize_status(view_device_id: str | None = None) -> dict[str, Any]:
         # the same cadence as the SOC card. Empty list for devices without
         # packs (e.g. HomePower 3000) — UI hides the card on empty.
         "battery_packs": view_packs,
-        "history": history,
+        "history": history if include_full_history else None,
+        **(
+            {"history_tail": history[-2:] if history else []}
+            if not include_full_history
+            else {}
+        ),
         "mock_mode": state.backend == "mock",
         "backend": state.backend,
         "low_battery_threshold": user_settings.get("low_battery_threshold"),
@@ -1607,10 +1711,10 @@ def serialize_status(view_device_id: str | None = None) -> dict[str, Any]:
         "hilo_meters": _enrich_hilo_meters(state.hilo.get_cached_meters()),
         "hilo_devices": state.hilo.get_cached_devices(),
         "hilo_challenges": _enrich_hilo_challenges(state.hilo.get_cached_challenges()),
-        "thinq_devices": state.thinq.get_cached_devices(),
+        "thinq_devices": _strip_heavy_raw_fields(state.thinq.get_cached_devices()),
         "midea_devices": state.midea.get_cached_devices(),
-        "tesla_devices": state.tesla.get_cached_devices(),
-        "airthings_devices": state.airthings.get_cached_devices(),
+        "tesla_devices": _strip_heavy_raw_fields(state.tesla.get_cached_devices()),
+        "airthings_devices": _strip_heavy_raw_fields(state.airthings.get_cached_devices()),
         "kasa_devices": [_enrich_kasa_for_ui(d) for d in state.kasa.list_devices()] if getattr(state, "kasa", None) else [],
         "wemo_devices": [_enrich_wemo_for_ui(d) for d in state.wemo.list_devices()] if getattr(state, "wemo", None) else [],
         "myq_devices": [_enrich_myq_for_ui(d) for d in state.myq.list_devices()] if getattr(state, "myq", None) else [],
@@ -1761,13 +1865,26 @@ def _enrich_hilo_meters(meters: list[dict]) -> list[dict]:
         sn = m.get("device_sn")
         if sn and energy_inst is not None:
             try:
-                t = energy_inst.totals(sn)
-                today_wh = t.get("today", {}).get("output_wh", 0.0)
+                wh_fn = getattr(energy_inst, "today_output_wh", None)
+                if callable(wh_fn):
+                    today_wh = wh_fn(sn)
+                else:
+                    t = energy_inst.totals(sn)
+                    today_wh = t.get("today", {}).get("output_wh", 0.0)
                 m["today_kwh"] = round(today_wh / 1000.0, 2)
-                today_hist = [
-                    r for r in energy_inst.history(sn, hours=24, bucket_s=3600)
-                    if (r.get("ts") or 0) >= today_since
-                ]
+                now_mono = time.monotonic()
+                h_key = (id(energy_inst), str(sn), now // 60)
+                h_cached = _HILO_HIST_CACHE.get(h_key)
+                if h_cached is not None and (now_mono - h_cached[0]) < 30.0:
+                    today_hist = h_cached[1]
+                else:
+                    today_hist = [
+                        r for r in _energy_history_light(energy_inst, sn, hours=24, bucket_s=3600)
+                        if (r.get("ts") or 0) >= today_since
+                    ]
+                    if len(_HILO_HIST_CACHE) > 32:
+                        _HILO_HIST_CACHE.clear()
+                    _HILO_HIST_CACHE[h_key] = (now_mono, today_hist)
             except Exception:
                 pass
 
@@ -1807,8 +1924,12 @@ def _enrich_kasa_for_ui(d: dict) -> dict:
     today_runtime_min = None
     if getattr(state, "energy", None) and sn:
         try:
-            t = state.energy.totals(sn)
-            today_wh = t.get("today", {}).get("output_wh", 0.0)
+            wh_fn = getattr(state.energy, "today_output_wh", None)
+            if callable(wh_fn):
+                today_wh = wh_fn(sn)
+            else:
+                t = state.energy.totals(sn)
+                today_wh = t.get("today", {}).get("output_wh", 0.0)
             today_kwh = round(today_wh / 1000.0, 3)
             if hasattr(state.energy, "active_runtime_min"):
                 today_runtime_min = state.energy.active_runtime_min(sn, hours=24)
@@ -1841,8 +1962,12 @@ def _enrich_wemo_for_ui(d: dict) -> dict:
     today_runtime_min = None
     if getattr(state, "energy", None) and sn:
         try:
-            t = state.energy.totals(sn)
-            today_wh = t.get("today", {}).get("output_wh", 0.0)
+            wh_fn = getattr(state.energy, "today_output_wh", None)
+            if callable(wh_fn):
+                today_wh = wh_fn(sn)
+            else:
+                t = state.energy.totals(sn)
+                today_wh = t.get("today", {}).get("output_wh", 0.0)
             today_kwh = round(today_wh / 1000.0, 3)
             if hasattr(state.energy, "active_runtime_min"):
                 today_runtime_min = state.energy.active_runtime_min(sn, hours=24)
@@ -1884,11 +2009,15 @@ def _enrich_myq_for_ui(d: dict) -> dict:
     today_open_min = None
     if getattr(state, "energy", None) and sn:
         try:
-            rows = state.energy.history(sn, hours=24, bucket_s=60)
-            if rows:
-                today_open_min = sum(
-                    1 for r in rows if (r.get("equipment_status") or 0) in (1, 2, 3)
-                )
+            open_fn = getattr(state.energy, "status_open_minutes_24h", None)
+            if callable(open_fn):
+                today_open_min = open_fn(sn, hours=24)
+            else:
+                rows = state.energy.history(sn, hours=24, bucket_s=60)
+                if rows:
+                    today_open_min = sum(
+                        1 for r in rows if (r.get("equipment_status") or 0) in (1, 2, 3)
+                    )
         except Exception:
             pass
 
@@ -1916,15 +2045,29 @@ def _enrich_myq_for_ui(d: dict) -> dict:
 def _enrich_sinope_devices(devs: list[dict]) -> list[dict]:
     if not devs or not getattr(state, "energy", None):
         return devs
+    sns = [d["device_sn"] for d in devs if d.get("device_sn")]
+    if not sns:
+        return devs
+    wh_map: dict[str, float] | None = None
+    map_fn = getattr(state.energy, "today_output_wh_map", None)
+    if callable(map_fn):
+        try:
+            wh_map = map_fn(sns)
+        except Exception:
+            wh_map = None
     for d in devs:
         sn = d.get("device_sn")
-        if sn:
-            try:
+        if not sn:
+            continue
+        try:
+            if wh_map is not None:
+                today_wh = wh_map.get(sn, 0.0)
+            else:
                 t = state.energy.totals(sn)
                 today_wh = t.get("today", {}).get("output_wh", 0.0)
-                d["today_kwh"] = round(today_wh / 1000.0, 2)
-            except Exception:
-                pass
+            d["today_kwh"] = round(today_wh / 1000.0, 2)
+        except Exception:
+            pass
     return devs
 
 
@@ -2584,7 +2727,8 @@ async def _smart_charge_evaluate(record: bool = True,
     # match the system-wide capacity it'll be paired with.
     starting_soc = _system_soc_pct(main_soc, device_sn, model_code)
     main_wh, pack_wh = _capacity_hints(device_sn)
-    energy_hist = state.energy.history(
+    energy_hist = await asyncio.to_thread(
+        state.energy.history,
         device_sn, hours=14 * 24, bucket_s=3600,
         main_capacity_wh=main_wh, pack_capacity_wh=pack_wh,
     )
@@ -2592,7 +2736,8 @@ async def _smart_charge_evaluate(record: bool = True,
     pack_count = _pack_count_for(device_sn)
     tz_off = int(weather.get("utc_offset_seconds") or device_location.get_tz_offset() or 0)
     car_load_w = _car_load_w(device_sn)
-    fcast = forecaster.build_forecast(
+    fcast = await asyncio.to_thread(
+        forecaster.build_forecast,
         energy_history=energy_hist,
         weather_hourly=weather["hourly"],
         starting_soc_pct=starting_soc,
@@ -2606,7 +2751,8 @@ async def _smart_charge_evaluate(record: bool = True,
     # floor injected. Used by compute_plan to decide if AC is actually
     # needed; with the floor on, predicted_sunrise_soc is at the target
     # by construction and the deficit math collapses to zero.
-    baseline_fcast = forecaster.build_forecast(
+    baseline_fcast = await asyncio.to_thread(
+        forecaster.build_forecast,
         energy_history=energy_hist,
         weather_hourly=weather["hourly"],
         starting_soc_pct=starting_soc,
@@ -3129,7 +3275,8 @@ async def _solar_charge_evaluate(record: bool = True,
             if not weather.get("error"):
                 starting_soc = _system_soc_pct(main_soc, device_sn, model_code)
                 main_wh, pack_wh = _capacity_hints(device_sn)
-                energy_hist = state.energy.history(
+                energy_hist = await asyncio.to_thread(
+                    state.energy.history,
                     device_sn, hours=14 * 24, bucket_s=3600,
                     main_capacity_wh=main_wh, pack_capacity_wh=pack_wh,
                 )
@@ -3144,7 +3291,8 @@ async def _solar_charge_evaluate(record: bool = True,
                 sc_tz_off = int(weather.get("utc_offset_seconds")
                                 or device_location.get_tz_offset() or 0)
                 sc_car_load_w = float(cfg.get("car_load_w") or 1400)
-                fcast_baseline = forecaster.build_forecast(
+                fcast_baseline = await asyncio.to_thread(
+                    forecaster.build_forecast,
                     energy_history=energy_hist,
                     weather_hourly=weather["hourly"],
                     starting_soc_pct=starting_soc,
@@ -3168,7 +3316,8 @@ async def _solar_charge_evaluate(record: bool = True,
                     + float(cfg.get("safety_margin_pp") or 5)
                     + float(cfg.get("on_hysteresis_pp") or 3)
                 )
-                fcast_with_div = forecaster.build_forecast(
+                fcast_with_div = await asyncio.to_thread(
+                    forecaster.build_forecast,
                     energy_history=energy_hist,
                     weather_hourly=weather["hourly"],
                     starting_soc_pct=starting_soc,
@@ -4165,31 +4314,41 @@ async def sync_water_heater_consumption(device: dict[str, Any], initial: bool = 
         if initial:
             # Backfill past 30 days of daily consumption to establish baseline history
             daily_hist = await state.sinope.fetch_device_consumption(did, period="daily")
-            for row in daily_hist:
-                dt_str = row.get("date")
-                wh = float(row.get("period") or 0.0)
-                if dt_str and wh >= 0:
-                    dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-                    state.energy.record_metered_daily_consumption(
-                        device_sn=sn,
-                        day_start_ts=int(dt.timestamp()),
-                        wh=wh,
-                    )
+
+            def _write_daily() -> None:
+                for row in daily_hist:
+                    dt_str = row.get("date")
+                    wh = float(row.get("period") or 0.0)
+                    if dt_str and wh >= 0:
+                        dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
+                        state.energy.record_metered_daily_consumption(
+                            device_sn=sn,
+                            day_start_ts=int(dt.timestamp()),
+                            wh=wh,
+                        )
+
+            if daily_hist:
+                await asyncio.to_thread(_write_daily)
             log.info("Backfilled %d daily consumption records for %s", len(daily_hist), sn)
 
         # Sync recent hourly consumption (typically last ~44-48 hours)
         hourly_hist = await state.sinope.fetch_device_consumption(did, period="hourly")
-        for row in hourly_hist:
-            dt_str = row.get("date")
-            wh = float(row.get("period") or 0.0)
-            if dt_str and wh >= 0:
-                dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-                state.energy.record_metered_hourly_consumption(
-                    device_sn=sn,
-                    period_start_ts=int(dt.timestamp()),
-                    wh=wh,
-                    water_temp_c=None,
-                )
+
+        def _write_hourly() -> None:
+            for row in hourly_hist:
+                dt_str = row.get("date")
+                wh = float(row.get("period") or 0.0)
+                if dt_str and wh >= 0:
+                    dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
+                    state.energy.record_metered_hourly_consumption(
+                        device_sn=sn,
+                        period_start_ts=int(dt.timestamp()),
+                        wh=wh,
+                        water_temp_c=None,
+                    )
+
+        if hourly_hist:
+            await asyncio.to_thread(_write_hourly)
         log.info("Synchronized %d metered hourly intervals for %s", len(hourly_hist), sn)
     except Exception as e:
         log.warning("Failed to sync water heater consumption for %s: %s", sn, e)
@@ -4952,6 +5111,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Vigie — Domotique & Énergie", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=500, compresslevel=5)
 
 
 @app.middleware("http")
@@ -5237,12 +5397,13 @@ def api_cost_summary(device_sn: str | None = None, mode: str = "battery"):
     capacity_wh = float(_total_capacity_wh(device_sn) if device_sn else 1264.0)
     now = time.time()
     today_start = _start_of_day(int(now))
+    cut_7d = now - 7 * 24 * 3600
+    cut_30d = now - 30 * 24 * 3600
 
-    today_hist = [r for r in state.energy.history(device_sn, hours=24, bucket_s=3600)
-                  if r.get("ts", 0) >= today_start]
-    hist_7d = state.energy.history(device_sn, hours=7 * 24, bucket_s=3600)
-    hist_30d = state.energy.history(device_sn, hours=30 * 24, bucket_s=3600)
-    life_hist = state.energy.history(device_sn, hours=24 * 365 * 5, bucket_s=3600)
+    life_hist = _energy_history_light(state.energy, device_sn, hours=24 * 365 * 5, bucket_s=3600)
+    today_hist = [r for r in life_hist if r.get("ts", 0) >= today_start]
+    hist_7d = [r for r in life_hist if r.get("ts", 0) >= cut_7d]
+    hist_30d = [r for r in life_hist if r.get("ts", 0) >= cut_30d]
 
     return {
         "device_sn": device_sn,
@@ -5423,7 +5584,8 @@ async def _build_and_record_forecast(device_sn: str | None) -> dict:
     starting_soc = _system_soc_pct(main_soc, device_sn, model_code)
     main_wh, pack_wh = _capacity_hints(device_sn)
 
-    energy_hist = state.energy.history(
+    energy_hist = await asyncio.to_thread(
+        state.energy.history,
         device_sn, hours=14 * 24, bucket_s=3600,
         main_capacity_wh=main_wh, pack_capacity_wh=pack_wh,
     )
@@ -5436,7 +5598,8 @@ async def _build_and_record_forecast(device_sn: str | None) -> dict:
                 "error_detail": str(weather["error"]),
                 "configured": True}
 
-    result = forecaster.build_forecast(
+    result = await asyncio.to_thread(
+        forecaster.build_forecast,
         energy_history=energy_hist,
         weather_hourly=weather["hourly"],
         starting_soc_pct=starting_soc,
@@ -5450,7 +5613,7 @@ async def _build_and_record_forecast(device_sn: str | None) -> dict:
     # Only persist when the forecast is actually fit — recording an
     # empty placeholder would corrupt prediction-accuracy analytics.
     if result.get("ready"):
-        state.energy.record_forecast(device_sn, time.time(), result["forecast"])
+        await asyncio.to_thread(state.energy.record_forecast, device_sn, time.time(), result["forecast"])
     # Today's actual solar so far — used by the day-strip "Today" tile
     # to show full-day total (actual past + forecast remaining) rather
     # than just the forward-looking remainder. Without this the user
@@ -7150,7 +7313,7 @@ async def _apply_location_occupancy_mode(
         saved_home_setpoints=saved_map,
         saved_daikin_home=saved_daikin,
     )
-    await broadcast_status("telemetry")
+    schedule_broadcast_status("telemetry")
     return {
         "ok": True,
         "system": system,
@@ -7279,7 +7442,7 @@ async def api_sinope_set_setpoint(device_id: str, req: Request):
                 equipment_status=heat_pct,
                 state_json=sinope_st,
             )
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return res
     except Exception as e:
         log.warning("Failed to update Sinopé setpoint for %s: %s", device_id, e)
@@ -7322,7 +7485,7 @@ async def api_sinope_set_mode(device_id: str, req: Request):
                 equipment_status=heat_pct,
                 state_json=sinope_st,
             )
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return res
     except Exception as e:
         log.warning("Failed to update Sinopé thermostat mode for %s: %s", device_id, e)
@@ -7340,7 +7503,7 @@ async def api_sinope_control_device(device_id: str, req: Request):
         raise HTTPException(400, "is_on (bool) required")
     try:
         res = await state.sinope.set_controller_state(device_id, bool(body["is_on"]))
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return res
     except Exception as e:
         log.warning("Failed to toggle Sinopé controller %s: %s", device_id, e)
@@ -7358,7 +7521,7 @@ async def api_sinope_valve_device(device_id: str, req: Request):
         raise HTTPException(400, "is_closed (bool) required")
     try:
         res = await state.sinope.set_valve_state(device_id, bool(body["is_closed"]))
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return res
     except Exception as e:
         log.warning("Failed to set Sinopé valve %s: %s", device_id, e)
@@ -7376,7 +7539,7 @@ async def api_sinope_acknowledge_alert(req: Request):
         raise HTTPException(400, "device_id is required")
     disconnect_date = body.get("disconnect_date")
     state.sinope.acknowledge_alert(device_id, disconnect_date)
-    await broadcast_status("telemetry")
+    schedule_broadcast_status("telemetry")
     return {"ok": True, "device_id": str(device_id)}
 
 
@@ -7397,7 +7560,7 @@ async def api_sinope_set_custom_device(device_id: str, req: Request):
     if not isinstance(body, dict):
         raise HTTPException(400, "body must be a JSON object")
     cfg = state.sinope.set_custom_device_config(device_id, body)
-    await broadcast_status("telemetry")
+    schedule_broadcast_status("telemetry")
     return {"ok": True, "device_id": str(device_id), "config": cfg}
 
 
@@ -7453,7 +7616,7 @@ async def api_sinope_poll():
                     ts=now,
                     power_w=power_w,
                 )
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
     return {"devices": _enrich_sinope_devices(devs)}
 
 
@@ -7617,7 +7780,7 @@ async def api_daikin_poll():
         except Exception as re:
             log.warning("daikin_rules check failed on manual poll: %s", re)
         await _evaluate_automations_now()
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
     return {"devices": _enrich_daikin_fan_runtime(state.daikin.get_cached_devices())}
 
 
@@ -7641,7 +7804,7 @@ async def api_daikin_set_msp(device_id: str, req: Request):
             heat_setpoint=float(heat_sp),
             cool_setpoint=float(cool_sp),
         )
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return res
     except Exception as e:
         log.warning("Failed to update Daikin setpoint: %s", e)
@@ -7659,7 +7822,7 @@ async def api_daikin_set_schedule(device_id: str, req: Request):
     sched_en = bool(body["schedule_enabled"])
     try:
         res = await state.daikin.set_schedule(device_id, sched_en)
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return res
     except Exception as e:
         log.warning("Failed to update Daikin schedule: %s", e)
@@ -7691,7 +7854,7 @@ async def api_daikin_set_fan(device_id: str, req: Request):
             fan_circulate_start=start_time,
             fan_circulate_stop=stop_time,
         )
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return res
     except Exception as e:
         log.warning("Failed to update Daikin fan: %s", e)
@@ -7733,7 +7896,7 @@ async def api_daikin_set_device_rules(device_id: str, req: Request):
                 hilo_challenges=state.hilo.get_cached_challenges(),
             )
             saved = daikin_rules.get_rules(clean_id)
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return {**saved, "evaluation": eval_res}
     except ValueError as e:
         raise HTTPException(400, str(e))
@@ -7767,7 +7930,7 @@ async def api_daikin_evaluate_device_rules(device_id: str, req: Request):
             airthings_devices=state.airthings.get_cached_devices(),
             hilo_challenges=state.hilo.get_cached_challenges(),
         )
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return res
     except Exception as e:
         log.warning("Failed evaluating Daikin rules for %s: %s", clean_id, e)
@@ -7792,7 +7955,7 @@ async def api_daikin_set_away(device_id: str, req: Request):
             heat_setpoint=float(heat_sp) if heat_sp is not None else None,
             cool_setpoint=float(cool_sp) if cool_sp is not None else None,
         )
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return res
     except Exception as e:
         log.warning("Failed to set Daikin away state for %s: %s", device_id, e)
@@ -7811,7 +7974,7 @@ async def api_daikin_start_air_clean(device_id: str, req: Request):
             pass
     try:
         res = await state.daikin.start_air_clean(device_id=device_id, duration_s=duration_s)
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return {"ok": True, "air_clean": res}
     except Exception as e:
         log.warning("Failed to start Daikin air clean for %s: %s", device_id, e)
@@ -7822,7 +7985,7 @@ async def api_daikin_start_air_clean(device_id: str, req: Request):
 async def api_daikin_stop_air_clean(device_id: str):
     try:
         res = await state.daikin.stop_air_clean(device_id=device_id, revert_fan=True)
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return {"ok": True, "air_clean": res}
     except Exception as e:
         log.warning("Failed to stop Daikin air clean for %s: %s", device_id, e)
@@ -8038,7 +8201,7 @@ async def api_hilo_poll(location_id: str | None = None):
     except Exception as e:
         log.warning("automation evaluate on hilo poll failed: %s", e)
     if meters or devices or challenges:
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
     return {
         "meters": _enrich_hilo_meters(meters),
         "devices": devices,
@@ -8182,7 +8345,7 @@ async def api_thinq_poll(location_id: str | None = None):
                 ts=now,
                 norm_dev=d,
             )
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
     return {"devices": devs}
 
 
@@ -8325,7 +8488,7 @@ async def api_midea_poll():
                 device_type="dehumidifier",
                 location_id=d.get("location_id"),
             )
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
     return {"devices": devs}
 
 
@@ -8364,7 +8527,7 @@ async def api_midea_control(device_id: str, req: Request):
                 )
             except Exception as e:
                 log.warning("failed to record dehumidifier sample on control: %s", e)
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return res
     except midea_client.MideaConfigError as e:
         raise HTTPException(400, str(e))
@@ -8380,7 +8543,7 @@ async def api_midea_set_location(device_id: str, req: Request):
         raise HTTPException(400, "invalid JSON")
     location_id = str((body or {}).get("location_id") or "maison").strip().lower()
     state.midea.set_device_location(device_id, location_id)
-    await broadcast_status("telemetry")
+    schedule_broadcast_status("telemetry")
     return {"ok": True, "device_id": device_id, "location_id": location_id}
 
 
@@ -8432,7 +8595,7 @@ async def api_midea_set_schedule(device_id: str, req: Request):
         raise HTTPException(400, "schedule dict required")
     try:
         saved = midea_schedule.set_schedule(clean_id, body)
-        await broadcast_status("telemetry")
+        schedule_broadcast_status("telemetry")
         return saved
     except ValueError as e:
         raise HTTPException(400, str(e))
@@ -8525,15 +8688,17 @@ def api_tesla_creds_delete():
 
 @app.get("/api/tesla/devices")
 async def api_tesla_devices(location_id: str | None = None):
-    devs = state.tesla.get_cached_devices(location_id)
-    if (not devs or len(devs) <= 1) and tesla_creds.has_tesla_vehicle_auth():
+    all_cached = state.tesla.get_cached_devices()
+    if (not all_cached or len(all_cached) <= 1) and tesla_creds.has_tesla_vehicle_auth():
         try:
-            devs = await state.tesla.poll_all()
-            if location_id:
-                norm_id = location_id.strip().lower()
-                devs = [d for d in devs if d.get("location_id") == norm_id]
+            all_cached = await state.tesla.poll_all()
         except Exception as e:
             log.warning("api_tesla_devices poll_all fallback error: %s", e)
+    if location_id and location_id.strip().lower() != "all":
+        norm_id = location_id.strip().lower()
+        devs = [d for d in all_cached if d.get("location_id") == norm_id]
+    else:
+        devs = all_cached
     return {"devices": devs, "count": len(devs)}
 
 
@@ -8551,7 +8716,7 @@ async def api_tesla_poll():
             location_id=d.get("location_id"),
         )
         state.energy.record_tesla_device(d["device_sn"], now, d)
-    await broadcast_status("telemetry")
+    schedule_broadcast_status("telemetry")
     return {"devices": devs, "count": len(devs)}
 
 
@@ -8576,7 +8741,7 @@ async def api_tesla_vehicle_wake(vin: str):
         location_id=res.get("location_id"),
     )
     state.energy.record_tesla_device(res["device_sn"], now, res)
-    await broadcast_status("telemetry")
+    schedule_broadcast_status("telemetry")
     return {"ok": True, "vehicle": res}
 
 
@@ -8680,7 +8845,7 @@ async def api_airthings_creds_save(req: Request):
             location_id=d.get("location_id"),
         )
         state.energy.record_airthings_sensor(d["device_sn"], now, d)
-    await broadcast_status("telemetry")
+    schedule_broadcast_status("telemetry")
 
     return {
         "ok": True,
@@ -8697,19 +8862,19 @@ async def api_airthings_creds_delete(location_id: str | None = None):
     if not airthings_creds.has_credentials():
         state.airthings._devices_by_id.clear()
         state.airthings._tokens.clear()
-    await broadcast_status("telemetry")
+    schedule_broadcast_status("telemetry")
     return {"ok": True}
 
 
 @app.get("/api/airthings/devices")
 async def api_airthings_devices(location_id: str | None = None):
-    devs = state.airthings.get_cached_devices(location_id)
-    if not devs and airthings_creds.has_credentials():
+    all_cached = state.airthings.get_cached_devices()
+    if not all_cached and airthings_creds.has_credentials():
         try:
             await state.airthings.poll_all_locations()
-            devs = state.airthings.get_cached_devices(location_id)
         except Exception as e:
             log.warning("api_airthings_devices fallback poll failed: %s", e)
+    devs = state.airthings.get_cached_devices(location_id)
     return {
         "devices": devs,
         "count": len(devs),
@@ -8757,7 +8922,7 @@ async def api_airthings_poll():
         )
     except Exception as e:
         log.warning("automation evaluate on airthings poll failed: %s", e)
-    await broadcast_status("telemetry")
+    schedule_broadcast_status("telemetry")
     return {"ok": True, "devices": devs, "count": len(devs)}
 
 
@@ -8773,22 +8938,27 @@ async def api_airthings_set_device_location(device_id: str, req: Request):
     updated = state.airthings.set_device_location(device_id, loc_id)
     if not updated:
         raise HTTPException(404, "Airthings device not found")
-    await broadcast_status("telemetry")
+    schedule_broadcast_status("telemetry")
     return {"ok": True, "device": updated}
 
 
 @app.get("/api/airthings/history/device")
-def api_airthings_device_history(device_sn: str, hours: int = 24):
+def api_airthings_device_history(device_sn: str, hours: int = 24, step_s: int | None = None):
     clean_sn = str(device_sn or "").strip()
     if not clean_sn:
         raise HTTPException(400, "device_sn required")
     if not clean_sn.startswith("airthings_"):
         clean_sn = f"airthings_{clean_sn}"
     hours = max(1, min(int(hours or 24), 24 * 90))
-    pts = state.energy.airthings_history(clean_sn, hours=hours)
+    if step_s is None:
+        eff_step_s = 300 if hours <= 48 else (900 if hours <= 24 * 7 else 3600)
+    else:
+        eff_step_s = max(60, min(int(step_s), 3600))
+    pts = state.energy.airthings_history(clean_sn, hours=hours, step_s=eff_step_s)
     return {
         "device_sn": clean_sn,
         "hours": hours,
+        "step_s": eff_step_s,
         "history": pts,
         "samples": pts,
     }
@@ -9193,7 +9363,8 @@ async def api_kasa_saved_list(refresh: bool = False,
         devices = [d for d in devices if (d.get("location_id") or "maison").lower() == location_id.lower()]
 
     if not refresh or not devices:
-        return {"devices": [_enrich_kasa_for_ui(d) for d in devices]}
+        enriched_cached = await asyncio.to_thread(lambda: [_enrich_kasa_for_ui(d) for d in devices])
+        return {"devices": enriched_cached}
 
     async def _probe(d):
         try:
@@ -9468,7 +9639,8 @@ async def api_wemo_saved_list(
             if (d.get("location_id") or "maison").lower() == location_id.lower()
         ]
     if not refresh or not devices:
-        return {"devices": [_enrich_wemo_for_ui(d) for d in devices]}
+        enriched_cached = await asyncio.to_thread(lambda: [_enrich_wemo_for_ui(d) for d in devices])
+        return {"devices": enriched_cached}
 
     async def _probe(d):
         try:
@@ -10198,12 +10370,16 @@ def api_myq_device_history(device_sn: str, hours: int = 24):
     sn = device_sn if device_sn.startswith("myq_") else state.myq.get_device_sn(device_sn)
     rows = state.energy.history(sn, hours=hours, bucket_s=bucket_s) if getattr(state, "energy", None) else []
 
-    # Also compute exact open minutes & open event transitions at 1-min resolution
-    raw_1m = state.energy.history(sn, hours=hours, bucket_s=60) if getattr(state, "energy", None) else []
-    open_min = sum(1 for r in raw_1m if (r.get("equipment_status") or 0) in (1, 2, 3))
+    open_min = 0
+    if getattr(state, "energy", None):
+        open_fn = getattr(state.energy, "status_open_minutes_24h", None)
+        if callable(open_fn):
+            open_min = open_fn(sn, hours=hours)
+        else:
+            open_min = sum(1 for r in rows if (r.get("equipment_status") or 0) in (1, 2, 3))
     open_events = 0
     prev_open = False
-    for r in raw_1m:
+    for r in rows:
         is_op = (r.get("equipment_status") or 0) in (1, 2, 3)
         if is_op and not prev_open:
             open_events += 1
@@ -10563,9 +10739,10 @@ async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     state.ws_clients[ws] = {"view_id": view_id, "auth_token": auth_token, "paused": False}
     try:
+        init_data = await asyncio.to_thread(serialize_status, view_device_id=view_id)
         await ws.send_text(json.dumps({
             "type": "snapshot",
-            "data": serialize_status(view_device_id=view_id),
+            "data": init_data,
         }))
         while True:
             raw = await ws.receive_text()
@@ -10584,16 +10761,18 @@ async def websocket_endpoint(ws: WebSocket):
                 info["paused"] = hidden
                 if not hidden:
                     cur_view = info.get("view_id")
+                    snap_data = await asyncio.to_thread(serialize_status, view_device_id=cur_view)
                     await ws.send_text(json.dumps({
                         "type": "snapshot",
-                        "data": serialize_status(view_device_id=cur_view),
+                        "data": snap_data,
                     }))
             elif mtype == "sync":
                 info["paused"] = False
                 cur_view = info.get("view_id")
+                snap_data = await asyncio.to_thread(serialize_status, view_device_id=cur_view)
                 await ws.send_text(json.dumps({
                     "type": "snapshot",
-                    "data": serialize_status(view_device_id=cur_view),
+                    "data": snap_data,
                 }))
     except WebSocketDisconnect:
         pass
@@ -10898,7 +11077,7 @@ async def api_backup_setup_restore_run(body: dict):
 def index():
     return FileResponse(
         WEB_DIR / "index.html",
-        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+        headers={"Cache-Control": "no-cache"},
     )
 
 
@@ -10931,8 +11110,12 @@ def service_worker():
 class _NoCacheStaticFiles(StaticFiles):
     async def get_response(self, path: str, scope):  # type: ignore[override]
         resp = await super().get_response(path, scope)
+        qs = scope.get("query_string") or b""
         if "cache-control" not in {k.lower() for k in resp.headers.keys()}:
-            resp.headers["Cache-Control"] = "no-cache"
+            if b"v=" in qs:
+                resp.headers["Cache-Control"] = "public, max-age=3600, stale-while-revalidate=86400"
+            else:
+                resp.headers["Cache-Control"] = "no-cache"
         return resp
 
 

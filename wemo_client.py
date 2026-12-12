@@ -21,6 +21,8 @@ from xml.sax.saxutils import escape as xml_escape
 
 import httpx
 
+from http_pool import shared_async_client
+
 from errors import ConfigError, IntegrationError, TransientError
 
 log = logging.getLogger("wemo_client")
@@ -338,7 +340,7 @@ async def discover(timeout: float = 3.0) -> list[dict[str, Any]]:
         log.info("WeMo discovery found 0 devices")
         return []
 
-    async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_S) as client:
+    async with shared_async_client(scope="wemo", timeout=_HTTP_TIMEOUT_S, httpx_mod=httpx) as client:
         async def _probe(host: str, port: int) -> dict[str, Any] | None:
             try:
                 return await _fetch_device_info(client, host, port)
@@ -383,7 +385,7 @@ async def status(host: str, port: int | None = None) -> dict[str, Any]:
 
     async def _attempt() -> dict[str, Any]:
         last_err: Exception | None = None
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_S) as client:
+        async with shared_async_client(scope="wemo", timeout=_HTTP_TIMEOUT_S, httpx_mod=httpx) as client:
             for p in ports:
                 try:
                     return await _fetch_device_info(client, clean_host, p)
@@ -404,7 +406,7 @@ async def set_state(host: str, on: bool, port: int | None = None) -> dict[str, A
 
     async def _attempt() -> dict[str, Any]:
         last_err: Exception | None = None
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_S) as client:
+        async with shared_async_client(scope="wemo", timeout=_HTTP_TIMEOUT_S, httpx_mod=httpx) as client:
             for p in ports:
                 try:
                     await _soap_call(
@@ -445,7 +447,7 @@ async def rename(host: str, name: str, port: int | None = None) -> dict[str, Any
 
     async def _attempt() -> dict[str, Any]:
         last_err: Exception | None = None
-        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT_S) as client:
+        async with shared_async_client(scope="wemo", timeout=_HTTP_TIMEOUT_S, httpx_mod=httpx) as client:
             for p in ports:
                 try:
                     root = await _soap_call(

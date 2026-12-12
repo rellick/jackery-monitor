@@ -25,6 +25,8 @@ import uuid
 
 import httpx
 
+from http_pool import shared_async_client
+
 from errors import ConfigError, IntegrationError, TransientError
 import locations
 import thinq_creds
@@ -137,7 +139,7 @@ class ThinQClient:
         headers = self._headers(token, country_norm, "test")
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as http:
+            async with shared_async_client(scope="thinq", timeout=self.timeout, httpx_mod=httpx) as http:
                 res = await http.get(f"{base_url}/devices", headers=headers)
                 if res.status_code == 200:
                     data = res.json()
@@ -183,7 +185,7 @@ class ThinQClient:
         headers = self._headers(token, country, norm_id)
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as http:
+            async with shared_async_client(scope="thinq", timeout=self.timeout, httpx_mod=httpx) as http:
                 res = await http.get(f"{base_url}/devices", headers=headers)
                 if res.status_code == 200:
                     data = res.json()
@@ -227,7 +229,7 @@ class ThinQClient:
         headers = self._headers(token, country, norm_id)
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as http:
+            async with shared_async_client(scope="thinq", timeout=self.timeout, httpx_mod=httpx) as http:
                 res = await http.get(f"{base_url}/devices/{device_id}/state", headers=headers)
                 if res.status_code == 200:
                     data = res.json()
@@ -273,7 +275,7 @@ class ThinQClient:
         headers["x-conditional-control"] = "true"
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as http:
+            async with shared_async_client(scope="thinq", timeout=self.timeout, httpx_mod=httpx) as http:
                 res = await http.post(f"{base_url}/devices/{device_id}/control", headers=headers, json=payload)
                 if res.status_code == 200:
                     data = res.json()

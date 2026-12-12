@@ -16,6 +16,7 @@ import base64
 import logging
 import os
 import secrets
+import threading
 
 from Crypto.Cipher import AES
 
@@ -23,31 +24,48 @@ log = logging.getLogger("crypto_util")
 
 KEY_PATH = os.environ.get("JACKERY_AT_REST_KEY_FILE", "/data/.jackery-creds.key")
 ENV_TAG = "v1"
+_KEY_CACHE: tuple[str, int, int, bytes] | None = None
+_KEY_LOCK = threading.Lock()
 
 
 def _get_or_create_key() -> bytes:
-    try:
-        with open(KEY_PATH, "rb") as f:
-            key = f.read()
-        if len(key) == 32:
-            return key
-        log.warning("at-rest key %s has wrong length (%d); regenerating", KEY_PATH, len(key))
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        log.warning("at-rest key %s unreadable (%s); regenerating", KEY_PATH, e)
-    key = secrets.token_bytes(32)
-    os.makedirs(os.path.dirname(KEY_PATH) or ".", exist_ok=True)
-    tmp = KEY_PATH + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(key)
-    try:
-        os.chmod(tmp, 0o600)
-    except Exception:
-        pass
-    os.replace(tmp, KEY_PATH)
-    log.info("generated new at-rest encryption key at %s", KEY_PATH)
-    return key
+    global _KEY_CACHE
+    path = KEY_PATH
+    with _KEY_LOCK:
+        try:
+            st = os.stat(path)
+            cached = _KEY_CACHE
+            if cached and cached[0] == path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+                return cached[3]
+            with open(path, "rb") as f:
+                key = f.read()
+            if len(key) == 32:
+                st2 = os.stat(path)
+                _KEY_CACHE = (path, st2.st_mtime_ns, st2.st_size, key)
+                return key
+            log.warning("at-rest key %s has wrong length (%d); regenerating", path, len(key))
+        except FileNotFoundError:
+            _KEY_CACHE = None
+        except Exception as e:
+            _KEY_CACHE = None
+            log.warning("at-rest key %s unreadable (%s); regenerating", path, e)
+        key = secrets.token_bytes(32)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(key)
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp, path)
+        try:
+            st3 = os.stat(path)
+            _KEY_CACHE = (path, st3.st_mtime_ns, st3.st_size, key)
+        except OSError:
+            _KEY_CACHE = None
+        log.info("generated new at-rest encryption key at %s", path)
+        return key
 
 
 def encrypt(plaintext: bytes) -> dict:

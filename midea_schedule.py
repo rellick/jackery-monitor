@@ -9,10 +9,12 @@ and a list of weekly scheduled events (power on/off, target setpoint, fan speed,
 from __future__ import annotations
 
 import asyncio
+import copy
 from datetime import datetime
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -25,6 +27,8 @@ DEFAULT_TIMEZONE = "America/Toronto"
 
 # In-memory execution cache: {(device_id, event_id, action, minute_stamp): timestamp}
 _executed_events: dict[tuple[str, str, str, str], float] = {}
+_SCHED_CACHE_LOCK = threading.Lock()
+_SCHED_CACHE: tuple[str, int, int, dict[str, dict[str, Any]]] | None = None
 
 
 def _clean_time(val: Any, default: str | None = None) -> str | None:
@@ -86,32 +90,55 @@ def validate_timezone(tz_name: str | None) -> str:
 
 def load_all() -> dict[str, dict[str, Any]]:
     """Load all device schedules from disk."""
-    if not os.path.exists(SCHEDULES_FILE):
-        return {}
-    try:
-        with open(SCHEDULES_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception as e:
-        log.warning("failed to load midea schedules from %s: %s", SCHEDULES_FILE, e)
-        return {}
+    global _SCHED_CACHE
+    path = SCHEDULES_FILE
+    with _SCHED_CACHE_LOCK:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            _SCHED_CACHE = None
+            return {}
+        except Exception as e:
+            _SCHED_CACHE = None
+            log.warning("failed to load midea schedules from %s: %s", path, e)
+            return {}
+        cached = _SCHED_CACHE
+        if cached and cached[0] == path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return copy.deepcopy(cached[3])
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                out = data if isinstance(data, dict) else {}
+                _SCHED_CACHE = (path, st.st_mtime_ns, st.st_size, copy.deepcopy(out))
+                return out
+        except Exception as e:
+            log.warning("failed to load midea schedules from %s: %s", path, e)
+            return {}
 
 
 def save_all(data: dict[str, Any]) -> None:
     """Save all device schedules to disk atomically."""
-    os.makedirs(os.path.dirname(SCHEDULES_FILE) or ".", exist_ok=True)
-    tmp_path = f"{SCHEDULES_FILE}.tmp.{os.getpid()}"
+    global _SCHED_CACHE
+    path = SCHEDULES_FILE
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-        os.replace(tmp_path, SCHEDULES_FILE)
+        os.replace(tmp_path, path)
+        with _SCHED_CACHE_LOCK:
+            try:
+                st = os.stat(path)
+                _SCHED_CACHE = (path, st.st_mtime_ns, st.st_size, copy.deepcopy(data))
+            except OSError:
+                _SCHED_CACHE = None
     except Exception as e:
         if os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
-        log.error("failed to save midea schedules to %s: %s", SCHEDULES_FILE, e)
+        log.error("failed to save midea schedules to %s: %s", path, e)
         raise
 
 

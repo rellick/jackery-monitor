@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 from typing import Any
 
 import crypto_util
@@ -37,6 +38,8 @@ import notifications
 log = logging.getLogger("myq_creds")
 
 PATH = os.environ.get("JACKERY_MYQ_CREDS_FILE", "/data/myq-creds.json")
+_CFG_LOCK = threading.Lock()
+_CFG_CACHE: tuple[str, int, int, dict[str, Any]] | None = None
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "imap_enabled": True,
@@ -64,32 +67,50 @@ def has_config() -> bool:
 
 def load_config() -> dict[str, Any]:
     """Return full decrypted configuration merged over DEFAULT_CONFIG."""
-    cfg = dict(DEFAULT_CONFIG)
-    try:
-        with open(PATH, encoding="utf-8") as f:
-            blob = json.load(f)
-    except FileNotFoundError:
-        return cfg
-    except Exception as e:
-        log.warning("myQ config file %s unreadable: %s", PATH, e)
-        return cfg
+    global _CFG_CACHE
+    path = PATH
+    with _CFG_LOCK:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            _CFG_CACHE = None
+            return dict(DEFAULT_CONFIG)
+        except Exception as e:
+            _CFG_CACHE = None
+            log.warning("myQ config file %s unreadable: %s", path, e)
+            return dict(DEFAULT_CONFIG)
+        cached = _CFG_CACHE
+        if cached and cached[0] == path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return dict(cached[3])
+        cfg = dict(DEFAULT_CONFIG)
+        try:
+            with open(path, encoding="utf-8") as f:
+                blob = json.load(f)
+        except FileNotFoundError:
+            _CFG_CACHE = None
+            return cfg
+        except Exception as e:
+            log.warning("myQ config file %s unreadable: %s", path, e)
+            return cfg
 
-    if not isinstance(blob, dict) or "ct" not in blob:
+        if not isinstance(blob, dict) or "ct" not in blob:
+            return cfg
+
+        pt = crypto_util.decrypt(blob)
+        if pt is None:
+            log.error("Failed to decrypt myQ config")
+            return cfg
+
+        try:
+            data = json.loads(pt.decode("utf-8"))
+            if isinstance(data, dict):
+                cfg.update(data)
+        except Exception as e:
+            log.error("Invalid JSON in decrypted myQ config: %s", e)
+            return cfg
+
+        _CFG_CACHE = (path, st.st_mtime_ns, st.st_size, dict(cfg))
         return cfg
-
-    pt = crypto_util.decrypt(blob)
-    if pt is None:
-        log.error("Failed to decrypt myQ config")
-        return cfg
-
-    try:
-        data = json.loads(pt.decode("utf-8"))
-        if isinstance(data, dict):
-            cfg.update(data)
-    except Exception as e:
-        log.error("Invalid JSON in decrypted myQ config: %s", e)
-
-    return cfg
 
 
 def ensure_webhook_token() -> str:
@@ -244,6 +265,7 @@ def save_config(new_cfg: dict[str, Any]) -> bool:
     payload = json.dumps(merged).encode("utf-8")
     blob = crypto_util.encrypt(payload)
     try:
+        global _CFG_CACHE
         os.makedirs(os.path.dirname(PATH) or ".", exist_ok=True)
         tmp = PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -253,6 +275,12 @@ def save_config(new_cfg: dict[str, Any]) -> bool:
         except Exception:
             pass
         os.replace(tmp, PATH)
+        with _CFG_LOCK:
+            try:
+                st = os.stat(PATH)
+                _CFG_CACHE = (PATH, st.st_mtime_ns, st.st_size, dict(merged))
+            except OSError:
+                _CFG_CACHE = None
         return True
     except Exception as e:
         log.error("Failed to save myQ config: %s", e)
@@ -260,6 +288,9 @@ def save_config(new_cfg: dict[str, Any]) -> bool:
 
 
 def clear() -> bool:
+    global _CFG_CACHE
+    with _CFG_LOCK:
+        _CFG_CACHE = None
     try:
         os.remove(PATH)
         return True

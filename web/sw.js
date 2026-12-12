@@ -8,9 +8,11 @@
  */
 
 // Bump this whenever the static-shell semantics change.
-const CACHE = 'vigie-shell-v21';
+const CACHE = 'vigie-shell-v22';
 const SHELL = [
   '/',
+  '/static/style.css',
+  '/static/sortable.min.js',
   '/static/app.js',
   '/static/icon.svg',
   '/manifest.webmanifest',
@@ -46,23 +48,48 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
 
+  // Only handle same-origin requests; never intercept Google Fonts or external hosts.
+  if (url.origin !== self.location.origin) return;
+
   // Don't intercept WebSocket upgrades, /api/* (live data), or /ws.
   if (url.pathname.startsWith('/api/') || url.pathname === '/ws') return;
 
-  // Network-first for everything else — falls back to cached shell when
-  // offline so the dashboard still loads its frame and shows the last
-  // telemetry the WS pushed before the connection dropped.
+  // Stale-While-Revalidate for static assets keyed by req.url (honors ?v= cache busters).
+  if (url.pathname.startsWith('/static/') || SHELL.includes(url.pathname) && url.pathname !== '/') {
+    event.respondWith(
+      caches.open(CACHE).then((c) =>
+        c.match(req.url).then((cached) => {
+          const netPromise = fetch(req)
+            .then((resp) => {
+              if (resp && resp.ok) {
+                c.put(req.url, resp.clone());
+              }
+              return resp;
+            })
+            .catch(() => cached || Response.error());
+          if (cached) {
+            event.waitUntil(netPromise.catch(() => {}));
+            return cached;
+          }
+          return netPromise;
+        })
+      )
+    );
+    return;
+  }
+
+  // Network-first for HTML navigation ('/') so new asset ?v= tags always win online.
   event.respondWith(
     fetch(req)
       .then((resp) => {
         if (resp && resp.ok && SHELL.includes(url.pathname)) {
           const copy = resp.clone();
-          caches.open(CACHE).then((c) => c.put(req, copy));
+          caches.open(CACHE).then((c) => c.put(req.url, copy));
         }
         return resp;
       })
       .catch(() =>
-        caches.match(req).then((c) => {
+        caches.match(req.url).then((c) => {
           if (c) return c;
           if (req.mode === 'navigate') return caches.match('/');
           return Response.error();

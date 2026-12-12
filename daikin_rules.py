@@ -26,9 +26,11 @@ Supported rule actions:
 from __future__ import annotations
 
 from datetime import datetime
+import copy
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from typing import Any
@@ -53,6 +55,8 @@ SPEED_LABELS_FR = {0: "Faible", 1: "Moyenne", 2: "Élevée"}
 
 # Runtime status per device_id so we don't thrash disk on every 60s evaluation tick
 _runtime_status: dict[str, dict[str, Any]] = {}
+_RULES_CACHE_LOCK = threading.Lock()
+_RULES_CACHE: tuple[str, int, int, dict[str, dict[str, Any]]] | None = None
 
 
 def _clean_time(val: Any, default: str = "00:00") -> str:
@@ -93,32 +97,55 @@ def validate_timezone(tz_name: str | None) -> str:
 
 def load_all() -> dict[str, dict[str, Any]]:
     """Load all Daikin rules configurations from disk."""
-    if not os.path.exists(RULES_FILE):
-        return {}
-    try:
-        with open(RULES_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
-    except Exception as e:
-        log.warning("Failed to load Daikin rules from %s: %s", RULES_FILE, e)
-        return {}
+    global _RULES_CACHE
+    path = RULES_FILE
+    with _RULES_CACHE_LOCK:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            _RULES_CACHE = None
+            return {}
+        except Exception as e:
+            _RULES_CACHE = None
+            log.warning("Failed to load Daikin rules from %s: %s", path, e)
+            return {}
+        cached = _RULES_CACHE
+        if cached and cached[0] == path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+            return copy.deepcopy(cached[3])
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                out = data if isinstance(data, dict) else {}
+                _RULES_CACHE = (path, st.st_mtime_ns, st.st_size, copy.deepcopy(out))
+                return out
+        except Exception as e:
+            log.warning("Failed to load Daikin rules from %s: %s", path, e)
+            return {}
 
 
 def save_all(data: dict[str, Any]) -> None:
     """Save all Daikin rules configurations to disk atomically."""
-    os.makedirs(os.path.dirname(RULES_FILE) or ".", exist_ok=True)
-    tmp_path = f"{RULES_FILE}.tmp.{os.getpid()}"
+    global _RULES_CACHE
+    path = RULES_FILE
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
     try:
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
-        os.replace(tmp_path, RULES_FILE)
+        os.replace(tmp_path, path)
+        with _RULES_CACHE_LOCK:
+            try:
+                st = os.stat(path)
+                _RULES_CACHE = (path, st.st_mtime_ns, st.st_size, copy.deepcopy(data))
+            except OSError:
+                _RULES_CACHE = None
     except Exception as e:
         if os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
-        log.error("Failed to save Daikin rules to %s: %s", RULES_FILE, e)
+        log.error("Failed to save Daikin rules to %s: %s", path, e)
         raise
 
 

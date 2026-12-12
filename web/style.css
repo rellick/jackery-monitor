@@ -144,7 +144,8 @@ a.brand:hover .logo-dot { transform: scale(1.15); transition: transform .15s; }
   border-radius: 8px;
   font-size: 13px;
   font-weight: 500;
-  transition: border-color .15s, background .15s;
+  touch-action: manipulation;
+  transition: border-color .15s, background-color .15s;
 }
 .btn:hover { border-color: #2f3744; background: #1f252d; }
 .btn-ghost { background: transparent; }
@@ -2040,11 +2041,12 @@ main {
 /* Hover tooltip for both Live and Energy charts */
 .chart-tooltip {
   position: fixed;
+  top: 0;
+  left: 0;
+  will-change: transform;
   pointer-events: none;
   z-index: 100;
-  background: rgba(20, 24, 29, .96);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(13, 17, 23, 0.96);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 10px 12px;
@@ -3172,7 +3174,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   padding: 6px 14px;
   border-radius: 999px;
   cursor: pointer;
-  transition: all .15s ease;
+  touch-action: manipulation;
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease;
 }
 
 .sinope-loc-pill:hover {
@@ -3674,7 +3677,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   padding: 4px 10px;
   border-radius: 6px;
   cursor: pointer;
-  transition: all .15s ease;
+  touch-action: manipulation;
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -3806,7 +3810,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   padding: 6px 14px;
   border-radius: 999px;
   cursor: pointer;
-  transition: all .15s ease;
+  touch-action: manipulation;
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease;
 }
 
 .daikin-loc-pill:hover {
@@ -4008,7 +4013,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   border: 1px solid var(--border-soft, #222938);
   color: var(--text-dim, #94a3b8);
   cursor: pointer;
-  transition: all .15s ease;
+  touch-action: manipulation;
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease, transform .1s ease;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4090,7 +4096,7 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   border: 1px solid var(--border-soft, #222938);
   color: var(--text, #f8fafc);
   cursor: pointer;
-  transition: all .15s ease;
+  transition: background-color .15s ease, border-color .15s ease, transform .1s ease;
   user-select: none;
   -webkit-user-select: none;
   touch-action: manipulation;
@@ -4192,7 +4198,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   padding: 5px 24px 5px 10px;
   cursor: pointer;
   outline: none;
-  transition: all .15s ease;
+  touch-action: manipulation;
+  transition: border-color .15s ease, color .15s ease;
 }
 
 .daikin-select:hover {
@@ -4291,7 +4298,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   color: #f87171;
   cursor: pointer;
   white-space: nowrap;
-  transition: all 0.15s ease;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
 .daikin-airclean-cancel-btn:hover {
@@ -4410,7 +4418,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   border: 1px solid var(--border-soft, #222938);
   color: var(--text-dim, #94a3b8);
   cursor: pointer;
-  transition: all 0.15s ease;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .daikin-dur-pill:hover:not(:disabled) {
@@ -4495,7 +4504,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   border: 1px solid rgba(255, 255, 255, 0.12);
   color: var(--text-dim, #94a3b8);
   cursor: pointer;
-  transition: all 0.15s ease;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .daikin-preset-btn:hover {
@@ -4775,7 +4785,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   padding: 6px 14px;
   border-radius: 999px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .hilo-loc-pill:hover {
@@ -5202,7 +5213,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   color: var(--text-dim, #94a3b8);
   border-radius: 20px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .thinq-loc-pill:hover {
@@ -5470,7 +5482,7 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  transition: all 0.15s ease;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
 .thinq-cavity-card.is-active {
@@ -5522,7 +5534,7 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   align-items: center;
   text-align: center;
   gap: 4px;
-  transition: all 0.15s ease;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
 .thinq-burner-card.is-active {
@@ -6039,8 +6051,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
 }
 
 @keyframes teslaPulse {
-  0%, 100% { opacity: 0.85; filter: brightness(1); }
-  50% { opacity: 1; filter: brightness(1.25); }
+  0%, 100% { opacity: 0.78; }
+  50% { opacity: 1; }
 }
 
 .tesla-charger-infer-chip {
@@ -6329,7 +6341,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   font-weight: 700;
   border-radius: 8px;
   cursor: pointer;
-  transition: all 0.2s ease;
+  touch-action: manipulation;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, opacity 0.15s ease;
   border: 1px solid transparent;
 }
 
@@ -6428,7 +6441,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   padding: 2px 8px;
   border-radius: 4px;
   cursor: pointer;
-  transition: all .15s ease;
+  touch-action: manipulation;
+  transition: background-color .15s ease, color .15s ease;
 }
 
 .kasa-dev-range-btn:hover {
@@ -6714,7 +6728,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   padding: 5px 10px;
   border-radius: 6px;
   cursor: pointer;
-  transition: all .15s;
+  touch-action: manipulation;
+  transition: background-color .15s ease, color .15s ease;
 }
 
 .occupancy-btn:hover {
@@ -7206,7 +7221,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   padding: 5px 12px;
   border-radius: 999px;
   cursor: pointer;
-  transition: all .15s ease;
+  touch-action: manipulation;
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -7402,7 +7418,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   padding: 7px 14px;
   border-radius: 8px;
   cursor: pointer;
-  transition: all .15s ease;
+  touch-action: manipulation;
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -7540,7 +7557,8 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   padding: 6px 12px;
   border-radius: 7px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  touch-action: manipulation;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   white-space: nowrap;
 }
 
@@ -7660,11 +7678,38 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
 
 /* Suppress CSS transitions & KPI value pulse when snapping directly to latest
    values upon initial load or returning from a backgrounded Safari tab. */
-html.vigie-no-transitions *,
-html.vigie-no-transitions *::before,
-html.vigie-no-transitions *::after {
+html.vigie-no-transitions .card,
+html.vigie-no-transitions .btn,
+html.vigie-no-transitions .tab-panel,
+html.vigie-no-transitions .switch,
+html.vigie-no-transitions .battery-bar-fill {
   transition: none !important;
 }
 html.vigie-no-transitions .kpi-value.changed > span:first-child {
   animation: none !important;
+}
+
+/* Isolate device card layout & style recalculation */
+.sinope-dev-card,
+.daikin-card,
+.hilo-dev-card,
+.thinq-card,
+.midea-device-card,
+.tesla-card,
+.kasa-card,
+.protection-valve-card,
+.protection-sensor-card,
+.airthings-device-card {
+  contain: layout style;
+}
+
+/* Eliminate 300ms tap delay on mobile/touch controls */
+.switch,
+.tab-btn,
+.loc-pill,
+.global-loc-pill,
+.sinope-step-btn,
+.midea-stepper-btn,
+.daikin-sp-btn {
+  touch-action: manipulation;
 }

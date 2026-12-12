@@ -21,6 +21,8 @@ from typing import Any, Callable, Coroutine
 
 import httpx
 
+from http_pool import shared_async_client
+
 import daikin_creds
 import locations
 from errors import ConfigError, IntegrationError, TransientError
@@ -244,7 +246,7 @@ class DaikinClient:
         # Attempt token refresh first if available
         if not force_refresh and self._mobile_refresh_token:
             try:
-                async with httpx.AsyncClient(timeout=self._request_timeout) as client:
+                async with shared_async_client(scope="daikin", timeout=self._request_timeout, httpx_mod=httpx) as client:
                     res = await client.post(
                         MOBILE_REFRESH_URL,
                         json={"email": email, "refreshToken": self._mobile_refresh_token},
@@ -265,7 +267,7 @@ class DaikinClient:
 
         # Full login with email + password
         try:
-            async with httpx.AsyncClient(timeout=self._request_timeout) as client:
+            async with shared_async_client(scope="daikin", timeout=self._request_timeout, httpx_mod=httpx) as client:
                 res = await client.post(
                     MOBILE_LOGIN_URL,
                     json={"email": email, "password": password},
@@ -311,7 +313,7 @@ class DaikinClient:
             "Accept": "application/json",
             "Authorization": f"Bearer {token}",
         }
-        async with httpx.AsyncClient(timeout=self._request_timeout) as client:
+        async with shared_async_client(scope="daikin", timeout=self._request_timeout, httpx_mod=httpx) as client:
             try:
                 res = await client.request(method, url, json=json_data, headers=headers)
             except httpx.TimeoutException as e:
@@ -366,7 +368,7 @@ class DaikinClient:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=self._request_timeout) as client:
+            async with shared_async_client(scope="daikin", timeout=self._request_timeout, httpx_mod=httpx) as client:
                 res = await client.post(TOKEN_URL, json=payload, headers=headers)
         except httpx.TimeoutException as e:
             raise DaikinTransientError(f"Daikin token request timed out: {e}") from e
@@ -411,7 +413,7 @@ class DaikinClient:
             "Authorization": f"Bearer {token}",
         }
 
-        async with httpx.AsyncClient(timeout=self._request_timeout) as client:
+        async with shared_async_client(scope="daikin", timeout=self._request_timeout, httpx_mod=httpx) as client:
             try:
                 res = await client.request(method, url, json=json_data, headers=headers)
             except httpx.TimeoutException as e:
@@ -452,7 +454,7 @@ class DaikinClient:
         # 1. Test Mobile API if password provided
         if email and password:
             try:
-                async with httpx.AsyncClient(timeout=self._request_timeout) as client:
+                async with shared_async_client(scope="daikin", timeout=self._request_timeout, httpx_mod=httpx) as client:
                     m_res = await client.post(
                         MOBILE_LOGIN_URL,
                         json={"email": email.strip(), "password": password.strip()},
@@ -482,7 +484,7 @@ class DaikinClient:
             try:
                 headers = {"Content-Type": "application/json", "x-api-key": api_key.strip()}
                 payload = {"email": email.strip(), "integratorToken": integrator_token.strip()}
-                async with httpx.AsyncClient(timeout=self._request_timeout) as client:
+                async with shared_async_client(scope="daikin", timeout=self._request_timeout, httpx_mod=httpx) as client:
                     o_res = await client.post(TOKEN_URL, json=payload, headers=headers)
                 if o_res.status_code == 200:
                     tok = o_res.json().get("accessToken")

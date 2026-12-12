@@ -39,7 +39,7 @@ class ForecastTablesMixin:
             rows.append((device_sn, made_at_hour, target, float(soc)))
         if not rows:
             return 0
-        with self._conn() as c:
+        with getattr(self, "_internal_conn", self._conn)() as c:
             c.executemany(
                 """INSERT OR REPLACE INTO forecast_predictions
                        (device_sn, made_at, target, predicted_soc)
@@ -77,7 +77,7 @@ class ForecastTablesMixin:
         cutoff_low = now - max_age_days * 86400
         if since_made_at_ts is not None:
             cutoff_low = max(cutoff_low, int(since_made_at_ts))
-        with self._conn() as c:
+        with getattr(self, "_read_conn", self._conn)() as c:
             rows = c.execute(
                 """SELECT p.made_at, p.target, p.predicted_soc,
                           (SELECT AVG(s.last_battery_pct)

@@ -47,7 +47,7 @@ class AutomationTablesMixin:
             (narration or "")[:512],
             plan.get("baseline_predicted_sunrise_soc_pct"),
         )
-        with self._conn() as c:
+        with getattr(self, "_internal_conn", self._conn)() as c:
             c.execute(
                 """INSERT OR REPLACE INTO smart_charge_decisions
                        (decided_at, device_sn, mode, action, executed, reason,
@@ -81,7 +81,7 @@ class AutomationTablesMixin:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY decided_at DESC LIMIT ?"
         params.append(int(limit))
-        with self._conn() as c:
+        with getattr(self, "_read_conn", self._conn)() as c:
             rows = c.execute(sql, params).fetchall()
         return [
             {"decided_at": r[0], "device_sn": r[1], "mode": r[2],
@@ -123,7 +123,7 @@ class AutomationTablesMixin:
             plan.get("car_load_w"),
             (plan.get("plug_state_before") or "")[:8],
         )
-        with self._conn() as c:
+        with getattr(self, "_internal_conn", self._conn)() as c:
             c.execute(
                 """INSERT OR REPLACE INTO solar_charge_decisions
                        (decided_at, device_sn, mode, action, executed, reason,
@@ -159,7 +159,7 @@ class AutomationTablesMixin:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY decided_at DESC LIMIT ?"
         params.append(int(limit))
-        with self._conn() as c:
+        with getattr(self, "_read_conn", self._conn)() as c:
             rows = c.execute(sql, params).fetchall()
         return [
             {"decided_at": r[0], "device_sn": r[1], "mode": r[2],
@@ -179,7 +179,7 @@ class AutomationTablesMixin:
         energy alongside today's solar production."""
         if not device_sn:
             return 0.0
-        with self._conn() as c:
+        with getattr(self, "_read_conn", self._conn)() as c:
             r = c.execute(
                 "SELECT COALESCE(SUM(solar_charge_diverted_wh), 0) "
                 "FROM samples WHERE device_sn = ? AND bucket >= ?",
@@ -269,7 +269,7 @@ class AutomationTablesMixin:
         if not rule_id or not action or not kasa_host:
             return None
         ts = int(fired_at if fired_at is not None else time.time())
-        with self._conn() as c:
+        with getattr(self, "_internal_conn", self._conn)() as c:
             cur = c.execute(
                 """INSERT INTO automation_firings
                        (fired_at, rule_id, rule_name, action, kasa_host,

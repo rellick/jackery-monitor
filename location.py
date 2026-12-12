@@ -36,6 +36,7 @@ log = logging.getLogger("location")
 LOCATION_PATH = os.environ.get("JACKERY_LOCATION_FILE", "/data/location.json")
 
 _lock = threading.Lock()
+_RAW_CACHE: tuple[str, int, int, dict | None] | None = None
 
 
 def _validate(lat: Any, lon: Any) -> tuple[float, float] | None:
@@ -53,21 +54,33 @@ def _validate(lat: Any, lon: Any) -> tuple[float, float] | None:
 
 
 def _read_raw() -> dict | None:
-    """Internal: load and validate the on-disk dict (or None).
-
-    Supports both encrypted ({v,alg,nonce,tag,ct}) and legacy plaintext
-    ({latitude,longitude,...}). Legacy records are auto-migrated to the
-    encrypted format on the next write."""
+    """Internal: load and validate the on-disk dict (or None). Caller holds _lock."""
+    global _RAW_CACHE
+    path = LOCATION_PATH
     try:
-        with open(LOCATION_PATH) as f:
+        st = os.stat(path)
+    except FileNotFoundError:
+        _RAW_CACHE = None
+        return None
+    except Exception as e:
+        _RAW_CACHE = None
+        log.warning("location file unreadable: %s", e)
+        return None
+    cached = _RAW_CACHE
+    if cached and cached[0] == path and cached[1] == st.st_mtime_ns and cached[2] == st.st_size:
+        return dict(cached[3]) if cached[3] is not None else None
+    try:
+        with open(path) as f:
             data = json.load(f)
     except FileNotFoundError:
+        _RAW_CACHE = None
         return None
     except Exception as e:
         log.warning("location file unreadable: %s", e)
         return None
     if not isinstance(data, dict):
         return None
+    parsed: dict | None = None
     # New encrypted form.
     if "ct" in data and "nonce" in data:
         pt = crypto_util.decrypt(data)
@@ -78,26 +91,34 @@ def _read_raw() -> dict | None:
         except Exception as e:
             log.error("location payload not valid JSON after decrypt: %s", e)
             return None
-        return inner if isinstance(inner, dict) else None
-    # Legacy plaintext form — return as-is; the next write will encrypt.
-    if "latitude" in data or "utc_offset_seconds" in data:
+        parsed = inner if isinstance(inner, dict) else None
+    elif "latitude" in data or "utc_offset_seconds" in data:
+        # Legacy plaintext form — return as-is; the next write will encrypt.
         log.info("loaded legacy plaintext location file; will encrypt on next write")
-        return data
-    return None
+        parsed = data
+    _RAW_CACHE = (path, st.st_mtime_ns, st.st_size, dict(parsed) if parsed is not None else None)
+    return dict(parsed) if parsed is not None else None
 
 
 def _write_record(record: dict) -> None:
     """Encrypt the cleartext record and write atomically. Caller holds _lock."""
-    os.makedirs(os.path.dirname(LOCATION_PATH) or ".", exist_ok=True)
+    global _RAW_CACHE
+    path = LOCATION_PATH
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     blob = crypto_util.encrypt(json.dumps(record).encode())
-    tmp = LOCATION_PATH + ".tmp"
+    tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(blob, f)
     try:
         os.chmod(tmp, 0o600)
     except Exception:
         pass
-    os.replace(tmp, LOCATION_PATH)
+    os.replace(tmp, path)
+    try:
+        st = os.stat(path)
+        _RAW_CACHE = (path, st.st_mtime_ns, st.st_size, dict(record))
+    except OSError:
+        _RAW_CACHE = None
 
 
 def get() -> dict | None:
@@ -215,7 +236,9 @@ def get_tz_offset() -> int | None:
 
 def clear() -> bool:
     """Remove the stored location."""
+    global _RAW_CACHE
     with _lock:
+        _RAW_CACHE = None
         try:
             os.remove(LOCATION_PATH)
             return True

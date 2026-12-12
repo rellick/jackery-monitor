@@ -28,6 +28,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from http_pool import shared_async_client
+
 from errors import ConfigError, IntegrationError, TransientError
 import hilo_creds
 import locations
@@ -548,7 +550,7 @@ class HiloClient:
             "refresh_token": refresh_token,
         }
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with shared_async_client(scope="hilo", timeout=self.timeout, httpx_mod=httpx) as client:
             try:
                 res = await client.post(AUTH_TOKEN, data=token_data)
                 res.raise_for_status()
@@ -627,7 +629,7 @@ class HiloClient:
         norm_id = location_id.strip().lower()
         token = await self.get_valid_token(norm_id)
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with shared_async_client(scope="hilo", timeout=self.timeout, httpx_mod=httpx) as client:
             try:
                 res = await client.get(API_LOCATIONS_URL, headers=self._api_headers(token))
                 res.raise_for_status()
@@ -657,7 +659,7 @@ class HiloClient:
             "variables": {"locationHiloId": location_hilo_id},
         }
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with shared_async_client(scope="hilo", timeout=self.timeout, httpx_mod=httpx) as client:
             try:
                 res = await client.post(PLATFORM_GRAPHQL_URL, headers=headers, json=payload)
                 res.raise_for_status()
@@ -708,7 +710,7 @@ class HiloClient:
             "User-Agent": "JackeryMonitor/1.0",
         }
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with shared_async_client(scope="hilo", timeout=self.timeout, httpx_mod=httpx) as client:
             try:
                 res = await client.get(url, headers=headers)
                 if res.status_code == 200:

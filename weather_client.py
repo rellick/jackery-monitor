@@ -42,6 +42,22 @@ DEFAULT_FORECAST_DAYS = 5
 
 _cache: dict[str, tuple[float, dict]] = {}  # key -> (expires_at, data)
 _cache_lock = threading.Lock()
+_weather_db_lock = threading.Lock()
+_weather_db = None
+
+
+def _get_db():
+    import os
+    import energy_db
+    cls = energy_db.EnergyDB
+    if not isinstance(cls, type) or cls.__name__ != "EnergyDB":
+        return cls()
+    db_path = os.environ.get("JACKERY_DB") or energy_db.DEFAULT_DB
+    with _weather_db_lock:
+        global _weather_db
+        if _weather_db is None or type(_weather_db) is not cls or getattr(_weather_db, "path", None) != db_path:
+            _weather_db = cls(db_path)
+        return _weather_db
 
 
 def _cache_key(lat: float, lon: float, past_days: int, forecast_days: int) -> str:
@@ -169,8 +185,7 @@ async def fetch_irradiance(
     past_obs = [r for r in rows if r["ts"] <= cutoff_ts]
     if past_obs:
         try:
-            from energy_db import EnergyDB
-            EnergyDB().upsert_weather_observations(past_obs)
+            _get_db().upsert_weather_observations(past_obs)
         except Exception as e:
             log.debug("weather observation persist failed: %s", e)
 
@@ -180,8 +195,7 @@ async def fetch_irradiance(
     future_rows = [r for r in rows if r["ts"] > cutoff_ts]
     if future_rows:
         try:
-            from energy_db import EnergyDB
-            EnergyDB().replace_weather_forecast(future_rows, cutoff_ts)
+            _get_db().replace_weather_forecast(future_rows, cutoff_ts)
         except Exception as e:
             log.debug("weather forecast persist failed: %s", e)
 
@@ -208,11 +222,10 @@ def _serve_from_db(now: float, past_days: int, lat: float,
     not `synthetic`."""
     try:
         import location as loc_mod
-        from energy_db import EnergyDB
     except Exception:
         return None
     try:
-        db = EnergyDB()
+        db = _get_db()
         future, fetched_at = db.get_weather_forecast(since_ts=int(now))
         if not future:
             return None
@@ -251,13 +264,12 @@ def _synthesize_from_observations(now: float, past_days: int,
     """
     try:
         import location as loc_mod
-        from energy_db import EnergyDB
     except Exception:
         return None
     tz = loc_mod.get_tz_offset() or 0
     since = int(now) - max(int(past_days), 10) * 86400
     try:
-        obs = EnergyDB().list_weather_observations(since_ts=since)
+        obs = _get_db().list_weather_observations(since_ts=since)
     except Exception as e:
         log.debug("synthetic weather: obs read failed: %s", e)
         return None

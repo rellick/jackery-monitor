@@ -18,6 +18,8 @@ from typing import Any
 
 import httpx
 
+from http_pool import shared_async_client
+
 import locations
 import sinope_creds
 from errors import ConfigError, IntegrationError, TransientError
@@ -307,7 +309,7 @@ class SinopeClient:
     async def logout(self) -> None:
         if self._session_id:
             try:
-                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                async with shared_async_client(scope="sinope", timeout=self.timeout, httpx_mod=httpx) as client:
                     await client.get(
                         LOGOUT_URL,
                         headers=self._get_headers(),
@@ -343,7 +345,7 @@ class SinopeClient:
             "stayConnected": 1,
         }
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with shared_async_client(scope="sinope", timeout=self.timeout, httpx_mod=httpx) as client:
                 res = await client.post(
                     LOGIN_URL,
                     json=payload,
@@ -397,7 +399,7 @@ class SinopeClient:
                 "interface": "neviweb",
                 "stayConnected": 1,
             }
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with shared_async_client(scope="sinope", timeout=self.timeout, httpx_mod=httpx) as client:
                 res = await client.post(
                     LOGIN_URL,
                     json=payload,
@@ -452,7 +454,7 @@ class SinopeClient:
         headers.update(self._get_headers())
         cookies = kwargs.pop("cookies", self._cookies)
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with shared_async_client(scope="sinope", timeout=self.timeout, httpx_mod=httpx) as client:
             res = await client.request(method, url, headers=headers, cookies=cookies, **kwargs)
             needs_reauth = False
             if res.status_code in (401, 403):
@@ -1108,23 +1110,18 @@ class SinopeClient:
         target_mode = mode_norm
         try:
             if mode_norm == "auto":
-                # When resuming schedule ('auto'), Neviweb takes ~0.6s to 1.2s to recompute the scheduled roomSetpoint.
-                # Query lightweight attributes (roomSetpoint, setpointMode) with a short retry loop.
-                for attempt in range(3):
-                    await asyncio.sleep(0.6 if attempt == 0 else 0.4)
-                    try:
-                        attrs = await self.fetch_device_attributes(dev_id_str, requested_attrs=["roomSetpoint", "setpointMode"])
-                        sp = _extract_number(attrs.get("roomSetpoint"))
-                        sm = _extract_str(attrs.get("setpointMode"))
-                        if sm:
-                            target_mode = sm.strip()
-                        if sp is not None:
-                            target_sp = sp
-                            # If setpoint changed from bypass setpoint or if setpointMode settled to auto, accept immediately
-                            if (prev_sp is not None and abs(sp - prev_sp) > 0.01) or (target_mode == "auto" and attempt >= 1):
-                                break
-                    except Exception as poll_err:
-                        log.debug("Polling roomSetpoint after mode change attempt %d failed: %s", attempt, poll_err)
+                # Brief pause before fetching the restored scheduled roomSetpoint; background polling catches any delayed update.
+                await asyncio.sleep(0.25)
+                try:
+                    attrs = await self.fetch_device_attributes(dev_id_str, requested_attrs=["roomSetpoint", "setpointMode"])
+                    sp = _extract_number(attrs.get("roomSetpoint"))
+                    sm = _extract_str(attrs.get("setpointMode"))
+                    if sm:
+                        target_mode = sm.strip()
+                    if sp is not None:
+                        target_sp = sp
+                except Exception as poll_err:
+                    log.debug("Polling roomSetpoint after mode change failed: %s", poll_err)
             else:
                 attrs = await self.fetch_device_attributes(dev_id_str, requested_attrs=["roomSetpoint", "setpointMode"])
                 sp = _extract_number(attrs.get("roomSetpoint"))
