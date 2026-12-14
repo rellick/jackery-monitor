@@ -26017,7 +26017,7 @@ function drawAirthingsHistoryChart(samples) {
     if (st != null) radonVals.push(st);
     if (lt != null) radonVals.push(lt);
   });
-  const defaultTop = isPci ? 6.0 : 250;
+  const defaultTop = isPci ? 3.5 : 130;
   const maxRadon = Math.max(defaultTop, ...(radonVals.length ? radonVals : [defaultTop])) * 1.15;
 
   // Top-right legend for Short-Term vs Long-Term Radon curves
@@ -26033,7 +26033,7 @@ function drawAirthingsHistoryChart(samples) {
   ctx.fillText('— Court terme (24 h)', w - padR - ltLegW, 15);
   ctx.restore();
 
-  // Grid & threshold line (Health Canada 200 Bq/m³ = 5,4 pCi/L)
+  // Grid & threshold line (WHO / OMS 100 Bq/m³ = 2,7 pCi/L)
   ctx.strokeStyle = 'rgba(148,163,184,0.12)';
   ctx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) {
@@ -26049,7 +26049,7 @@ function drawAirthingsHistoryChart(samples) {
     ctx.fillText(isPci ? val.toFixed(1).replace('.', ',') : Math.round(val), padL - 6, y + 3);
   }
 
-  const threshVal = isPci ? (200 / 37.0) : 200;
+  const threshVal = isPci ? (100 / 37.0) : 100;
   if (threshVal <= maxRadon) {
     const ty = padT + plotH * (1 - threshVal / maxRadon);
     ctx.save();
@@ -26062,7 +26062,7 @@ function drawAirthingsHistoryChart(samples) {
     ctx.fillStyle = '#ef4444';
     ctx.font = '10px sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText(isPci ? 'Seuil 5,4 pCi/L (200 Bq/m³)' : 'Seuil Santé Canada 200 Bq/m³', padL + 6, ty - 4);
+    ctx.fillText(isPci ? 'Seuil OMS 2,7 pCi/L (100 Bq/m³)' : 'Seuil OMS 100 Bq/m³', padL + 6, ty - 4);
     ctx.restore();
   }
 
