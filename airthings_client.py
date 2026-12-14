@@ -355,11 +355,8 @@ class AirthingsClient:
 
         radon_st_bq = _to_float(merged_samples.get("radonShortTermAvg"))
         radon_lt_bq = _to_float(merged_samples.get("radonLongTermAvg"))
-        # If API device only returns radonShortTermAvg in /latest-samples, preserve long-term if known
-        # or provide short-term as estimate with explicit flag
         has_native_lt = radon_lt_bq is not None
-        if radon_lt_bq is None and radon_st_bq is not None:
-            radon_lt_bq = radon_st_bq
+        radon_lt_source = "native" if has_native_lt else None
 
         radon_st_pci = bq_to_pci(radon_st_bq)
         radon_lt_pci = bq_to_pci(radon_lt_bq)
@@ -413,6 +410,7 @@ class AirthingsClient:
             "radon_short_term_bq": radon_st_bq,
             "radon_long_term_bq": radon_lt_bq,
             "has_native_long_term": has_native_lt,
+            "radon_long_term_source": radon_lt_source,
             "radon_short_term_pci": radon_st_pci,
             "radon_long_term_pci": radon_lt_pci,
             "radon_status": radon_status,

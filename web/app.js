@@ -23617,6 +23617,8 @@ function renderHomeOverviewTab() {
       fAirthings.forEach(d => {
         const rStr = typeof formatRadonValue === 'function' ? formatRadonValue(d.radon_short_term_bq, d.radon_short_term_pci) : (d.radon_short_term_bq != null ? `${Math.round(d.radon_short_term_bq)} Bq/m³` : '—');
         const ltStr = typeof formatRadonValue === 'function' ? formatRadonValue(d.radon_long_term_bq, d.radon_long_term_pci) : (d.radon_long_term_bq != null ? `${Math.round(d.radon_long_term_bq)} Bq/m³` : '—');
+        const ltSpan = typeof formatRadonLongTermSpan === 'function' ? formatRadonLongTermSpan(d) : '';
+        const ltSpanTxt = ltSpan ? ` (${escapeHtml(ltSpan)})` : '';
         const rStatus = d.radon_status || 'unknown';
         const badgeColor = rStatus === 'high' ? '#ef4444' : (rStatus === 'fair' ? '#f59e0b' : '#22c55e');
         const badgeLbl = rStatus === 'high' ? 'Action (≥200)' : (rStatus === 'fair' ? 'Modéré (100–199)' : 'Bon (<100)');
@@ -23636,7 +23638,7 @@ function renderHomeOverviewTab() {
             </div>
             <div style="display:flex; justify-content:space-between; align-items:baseline; margin-top:6px;">
               <span style="font-size:21px; font-weight:700; font-family:var(--font-mono); color:${badgeColor};">${rStr}</span>
-              <span class="hint" style="font-size:11.5px;">Long terme : <b>${ltStr}</b> · <span style="color:${badgeColor}; font-weight:600;">${badgeLbl}</span></span>
+              <span class="hint" style="font-size:11.5px;">Long terme${ltSpanTxt} : <b>${ltStr}</b> · <span style="color:${badgeColor}; font-weight:600;">${badgeLbl}</span></span>
             </div>
           </div>
         `;
@@ -23870,6 +23872,8 @@ function renderUnifiedClimateTab() {
           ${fAirthings.length ? fAirthings.map(d => {
             const rStr = typeof formatRadonValue === 'function' ? formatRadonValue(d.radon_short_term_bq, d.radon_short_term_pci) : (d.radon_short_term_bq != null ? `${Math.round(d.radon_short_term_bq)} Bq/m³` : '—');
             const ltStr = typeof formatRadonValue === 'function' ? formatRadonValue(d.radon_long_term_bq, d.radon_long_term_pci) : (d.radon_long_term_bq != null ? `${Math.round(d.radon_long_term_bq)} Bq/m³` : '—');
+            const ltSpan = typeof formatRadonLongTermSpan === 'function' ? formatRadonLongTermSpan(d) : '';
+            const ltSpanTxt = ltSpan ? ` (${escapeHtml(ltSpan)})` : '';
             const rStatus = d.radon_status || 'unknown';
             const badgeColor = rStatus === 'high' ? '#ef4444' : (rStatus === 'fair' ? '#f59e0b' : '#22c55e');
             const badgeLbl = rStatus === 'high' ? 'Action (≥ 200 Bq/m³)' : (rStatus === 'fair' ? 'Modéré (100–199)' : 'Bon (< 100 Bq/m³)');
@@ -23880,7 +23884,7 @@ function renderUnifiedClimateTab() {
                   <span style="font-size:11.5px; font-weight:700; color:${badgeColor};">${badgeLbl}</span>
                 </div>
                 <div style="font-size:22px; font-weight:700; font-family:var(--font-mono); color:${badgeColor}; margin:4px 0;">
-                  ${rStr} <small class="hint">Long terme : ${ltStr}</small>
+                  ${rStr} <small class="hint">Long terme${ltSpanTxt} : ${ltStr}</small>
                 </div>
                 <div style="display:flex; justify-content:space-between; align-items:center;">
                   <span class="hint">${d.co2_ppm != null ? `CO₂ : ${Math.round(d.co2_ppm)} ppm · ` : ''}${d.voc_ppb != null ? `COV : ${Math.round(d.voc_ppb)} ppb · ` : ''}${d.humidity_pct != null ? `${Math.round(d.humidity_pct)} % HR` : ''}</span>
@@ -25540,6 +25544,19 @@ function formatRadonValue(bqVal, pciVal = null, includeSecondary = false) {
   return includeSecondary ? `${bq} Bq/m³ (${pci} pCi/L)` : `${bq} Bq/m³`;
 }
 
+function formatRadonLongTermSpan(d) {
+  if (!d || !d.radon_long_term_source || d.radon_long_term_source === 'native') return '';
+  if (d.radon_long_term_source === 'short_term_fallback') return 'collecte';
+  if (d.radon_long_term_source === 'computed') {
+    const days = Number(d.radon_long_term_days);
+    if (Number.isFinite(days) && days >= 1) return `${Math.round(days)} j`;
+    const hrs = Number(d.radon_long_term_hours);
+    if (Number.isFinite(hrs) && hrs >= 1) return `${Math.round(hrs)} h`;
+    return '< 1 h';
+  }
+  return '';
+}
+
 function getRadonStatusMeta(bqVal) {
   if (bqVal == null || !Number.isFinite(Number(bqVal))) {
     return { status: 'unknown', label: 'En attente', color: 'var(--text-dim)', bg: 'rgba(148,163,184,0.12)' };
@@ -25677,12 +25694,16 @@ async function renderAirthingsTab(force = false) {
     const pciLong = (maxLong / 37.0).toFixed(2).replace('.', ',');
     const primaryStr = _airthingsRadonUnit === 'pci' ? `${pciLong} pCi/L` : `${Math.round(maxLong)} Bq/m³`;
     const secStr = _airthingsRadonUnit === 'pci' ? `${Math.round(maxLong)} Bq/m³` : `${pciLong} pCi/L`;
+    const maxLongDev = filtered.find(d => d.radon_long_term_bq != null && Number(d.radon_long_term_bq) === maxLong);
+    const ltSpan = formatRadonLongTermSpan(maxLongDev);
     if (kpiLongVal) {
       kpiLongVal.textContent = primaryStr;
       kpiLongVal.style.color = meta.color;
     }
     if (kpiLongSub) {
-      kpiLongSub.textContent = `Moyenne long terme (${secStr})`;
+      kpiLongSub.textContent = ltSpan
+        ? `Moyenne cumulative ${ltSpan} (${secStr})`
+        : `Moyenne long terme (${secStr})`;
     }
   } else {
     if (kpiLongVal) { kpiLongVal.textContent = '—'; kpiLongVal.style.color = ''; }
@@ -25729,6 +25750,8 @@ async function renderAirthingsTab(force = false) {
       loc: d.location_id,
       st: d.radon_short_term_bq,
       lt: d.radon_long_term_bq,
+      ltSrc: d.radon_long_term_source,
+      ltDays: d.radon_long_term_days,
       t: d.temp_c,
       h: d.humidity_pct,
       co2: d.co2_ppm,
@@ -25749,6 +25772,10 @@ async function renderAirthingsTab(force = false) {
     const longMeta = getRadonStatusMeta(d.radon_long_term_bq);
     const shortPrimary = formatRadonValue(d.radon_short_term_bq, d.radon_short_term_pci, true);
     const longPrimary = formatRadonValue(d.radon_long_term_bq, d.radon_long_term_pci, true);
+    const ltSpan = formatRadonLongTermSpan(d);
+    const ltTitle = d.radon_long_term_source === 'computed'
+      ? "Moyenne cumulative calculée par Vigie sur l'historique enregistré (l'API Airthings ne fournit pas de moyenne long terme pour ce modèle)."
+      : '';
     const locId = (d.location_id || 'maison').toLowerCase();
     const hasDaikinAtLoc = allDaikinDevs.some(dk => (dk.location_id || 'maison').toLowerCase() === locId);
     const battStr = d.battery_pct != null ? `🔋 ${Math.round(d.battery_pct)} %` : '';
@@ -25786,8 +25813,8 @@ async function renderAirthingsTab(force = false) {
               ${escapeHtml(shortPrimary)}
             </div>
           </div>
-          <div style="text-align:right;">
-            <div class="hint" style="font-size:11px; text-transform:uppercase; letter-spacing:0.04em;">Moyenne long terme</div>
+          <div style="text-align:right;"${ltTitle ? ` title="${escapeHtml(ltTitle)}"` : ''}>
+            <div class="hint" style="font-size:11px; text-transform:uppercase; letter-spacing:0.04em;">Moyenne long terme${ltSpan ? ` (${escapeHtml(ltSpan)})` : ''}</div>
             <div style="font-size:16px; font-weight:700; font-family:var(--font-mono); color:${longMeta.color}; margin-top:4px;">
               ${escapeHtml(longPrimary)}
             </div>
@@ -25994,11 +26021,12 @@ function drawAirthingsHistoryChart(samples) {
   const maxRadon = Math.max(defaultTop, ...(radonVals.length ? radonVals : [defaultTop])) * 1.15;
 
   // Top-right legend for Short-Term vs Long-Term Radon curves
+  const isComputedLt = samples.some(s => s.radon_long_term_source === 'computed');
   ctx.save();
   ctx.font = '10.5px sans-serif';
   ctx.textAlign = 'right';
   ctx.fillStyle = '#f59e0b';
-  const ltLeg = '— Long terme';
+  const ltLeg = isComputedLt ? '— Long terme (cumul.)' : '— Long terme';
   ctx.fillText(ltLeg, w - padR, 15);
   const ltLegW = ctx.measureText(ltLeg).width + 14;
   ctx.fillStyle = '#ef4444';
@@ -26099,7 +26127,7 @@ function drawAirthingsHistoryChart(samples) {
     let rows = `
       <div class="cht-ts">${escapeHtml(tsStr)}</div>
       <div class="cht-row"><i style="background:#ef4444; border-radius:50%"></i> Radon 24 h : <b>${fmtR(stVal)}</b></div>
-      <div class="cht-row"><i style="background:#f59e0b; border-radius:50%"></i> Radon long terme : <b>${fmtR(ltVal)}</b></div>
+      <div class="cht-row"><i style="background:#f59e0b; border-radius:50%"></i> Radon long terme${isComputedLt ? ' (cumul.)' : ''} : <b>${fmtR(ltVal)}</b></div>
     `;
     if (p.humidity_pct != null) {
       rows += `<div class="cht-row"><i style="background:#38bdf8; border-radius:50%"></i> Humidité : <b>${Math.round(p.humidity_pct)} %</b></div>`;

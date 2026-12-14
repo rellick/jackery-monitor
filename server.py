@@ -996,7 +996,7 @@ async def poll_loop() -> None:
                         active_sn=active_sn,
                         tz_offset=tz_off,
                         online_by_sn=online_by_sn,
-                        airthings_devices=state.airthings.get_cached_devices(),
+                        airthings_devices=_get_enriched_airthings_devices(),
                         hilo_challenges=state.hilo.get_cached_challenges(),
                         outdoor_temps=_build_outdoor_temps_map(),
                     )
@@ -1714,7 +1714,7 @@ def serialize_status(
         "thinq_devices": _strip_heavy_raw_fields(state.thinq.get_cached_devices()),
         "midea_devices": state.midea.get_cached_devices(),
         "tesla_devices": _strip_heavy_raw_fields(state.tesla.get_cached_devices()),
-        "airthings_devices": _strip_heavy_raw_fields(state.airthings.get_cached_devices()),
+        "airthings_devices": _strip_heavy_raw_fields(_get_enriched_airthings_devices()),
         "kasa_devices": [_enrich_kasa_for_ui(d) for d in state.kasa.list_devices()] if getattr(state, "kasa", None) else [],
         "wemo_devices": [_enrich_wemo_for_ui(d) for d in state.wemo.list_devices()] if getattr(state, "wemo", None) else [],
         "myq_devices": [_enrich_myq_for_ui(d) for d in state.myq.list_devices()] if getattr(state, "myq", None) else [],
@@ -2095,6 +2095,73 @@ def _enrich_daikin_fan_runtime(devs: list[dict]) -> list[dict]:
             except Exception:
                 pass
     return devs
+
+
+_AIRTHINGS_LT_CACHE: dict[str, tuple[float, dict | None]] = {}
+_AIRTHINGS_LT_CACHE_TTL_S = 60.0
+
+
+def _enrich_airthings_devices(devs: list[dict], *, force_refresh: bool = False) -> list[dict]:
+    """Shallow-copy Airthings devices and compute cumulative SQLite long-term radon when native is absent."""
+    if not devs:
+        return []
+    energy_inst = getattr(state, "energy", None)
+    now_mono = time.monotonic()
+    out: list[dict] = []
+    for raw_d in devs:
+        if not isinstance(raw_d, dict):
+            continue
+        d = dict(raw_d)
+        if d.get("has_native_long_term") is True and d.get("radon_long_term_bq") is not None:
+            d["radon_long_term_source"] = "native"
+            out.append(d)
+            continue
+
+        sn = d.get("device_sn")
+        lt: dict | None = None
+        if sn and energy_inst is not None and hasattr(energy_inst, "airthings_long_term_radon"):
+            cached = _AIRTHINGS_LT_CACHE.get(sn)
+            if not force_refresh and cached is not None and (now_mono - cached[0]) < _AIRTHINGS_LT_CACHE_TTL_S:
+                lt = cached[1]
+            else:
+                try:
+                    lt = energy_inst.airthings_long_term_radon(sn, max_days=365)
+                    _AIRTHINGS_LT_CACHE[sn] = (now_mono, lt)
+                except Exception:
+                    lt = cached[1] if cached is not None else None
+
+        if lt is not None:
+            d["radon_long_term_bq"] = lt["avg_bq"]
+            d["radon_long_term_pci"] = lt["avg_pci"]
+            d["radon_long_term_source"] = "computed"
+            d["radon_long_term_days"] = lt["span_days"]
+            d["radon_long_term_hours"] = lt["span_hours"]
+            d["radon_long_term_since_ts"] = lt["first_ts"]
+            d["radon_long_term_samples"] = lt["sample_count"]
+        elif d.get("radon_short_term_bq") is not None:
+            st_bq = d["radon_short_term_bq"]
+            d["radon_long_term_bq"] = st_bq
+            d["radon_long_term_pci"] = (
+                d.get("radon_short_term_pci")
+                if d.get("radon_short_term_pci") is not None
+                else airthings_client.bq_to_pci(st_bq)
+            )
+            d["radon_long_term_source"] = "short_term_fallback"
+            d["radon_long_term_days"] = 0.0
+            d["radon_long_term_hours"] = 0.0
+        out.append(d)
+    return out
+
+
+def _get_enriched_airthings_devices(
+    location_id: str | None = None,
+    *,
+    force_refresh: bool = False,
+) -> list[dict]:
+    return _enrich_airthings_devices(
+        state.airthings.get_cached_devices(location_id),
+        force_refresh=force_refresh,
+    )
 
 
 # ---------- FastAPI ----------
@@ -4569,7 +4636,7 @@ async def daikin_poller_loop():
                     try:
                         await daikin_rules.check_and_execute_rules(
                             state.daikin,
-                            airthings_devices=state.airthings.get_cached_devices(),
+                            airthings_devices=_get_enriched_airthings_devices(),
                             hilo_challenges=state.hilo.get_cached_challenges(),
                         )
                     except Exception as re:
@@ -4686,7 +4753,7 @@ async def hilo_poller_loop():
                     try:
                         await daikin_rules.check_and_execute_rules(
                             state.daikin,
-                            airthings_devices=state.airthings.get_cached_devices(),
+                            airthings_devices=_get_enriched_airthings_devices(),
                             hilo_challenges=challenges or state.hilo.get_cached_challenges(),
                         )
                     except Exception as re:
@@ -4699,7 +4766,7 @@ async def hilo_poller_loop():
                         active_sn=active_sn,
                         tz_offset=tz_off,
                         online_by_sn=online_by_sn,
-                        airthings_devices=state.airthings.get_cached_devices(),
+                        airthings_devices=_get_enriched_airthings_devices(),
                         hilo_challenges=challenges or state.hilo.get_cached_challenges(),
                         outdoor_temps=_build_outdoor_temps_map(),
                     )
@@ -4830,7 +4897,7 @@ async def midea_schedule_loop():
             if daikin_creds.has_credentials():
                 applied_daikin = await daikin_rules.check_and_execute_rules(
                     state.daikin,
-                    airthings_devices=state.airthings.get_cached_devices(),
+                    airthings_devices=_get_enriched_airthings_devices(),
                     hilo_challenges=state.hilo.get_cached_challenges(),
                 )
                 if applied_daikin:
@@ -4843,7 +4910,7 @@ async def midea_schedule_loop():
                     active_sn=active_sn,
                     tz_offset=tz_off,
                     online_by_sn=online_by_sn,
-                    airthings_devices=state.airthings.get_cached_devices(),
+                    airthings_devices=_get_enriched_airthings_devices(),
                     hilo_challenges=state.hilo.get_cached_challenges(),
                     outdoor_temps=_build_outdoor_temps_map(),
                 )
@@ -4871,6 +4938,7 @@ async def airthings_poller_loop():
                     devs = state.airthings.get_cached_devices()
 
                 if devs:
+                    devs = _enrich_airthings_devices(devs, force_refresh=True)
                     now = time.time()
                     for d in devs:
                         state.energy.upsert_device(
@@ -4882,6 +4950,8 @@ async def airthings_poller_loop():
                             location_id=d.get("location_id"),
                         )
                         state.energy.record_airthings_sensor(d["device_sn"], now, d)
+                        if d.get("radon_long_term_source") == "short_term_fallback":
+                            _AIRTHINGS_LT_CACHE.pop(d["device_sn"], None)
 
                         # Radon Health Canada Action Alert (>= 200 Bq/m³)
                         radon_bq = d.get("radon_short_term_bq")
@@ -4891,6 +4961,17 @@ async def airthings_poller_loop():
                                 loc_cfg = locations.get_location(loc_id) or {}
                                 loc_name = loc_cfg.get("name", loc_id.capitalize())
                                 radon_pci = d.get("radon_short_term_pci")
+                                lt_bq = d.get("radon_long_term_bq")
+                                lt_days = d.get("radon_long_term_days")
+                                if (
+                                    lt_bq is not None
+                                    and d.get("radon_long_term_source") == "computed"
+                                    and lt_days
+                                    and float(lt_days) >= 1
+                                ):
+                                    lt_detail = f"{float(lt_bq):.0f} Bq/m³ (moy. {int(round(float(lt_days)))} j)"
+                                else:
+                                    lt_detail = f"{float(lt_bq if lt_bq is not None else radon_bq):.0f} Bq/m³"
                                 asyncio.create_task(notifications.dispatch_alert(
                                     alert_key=f"radon_high_{d['device_sn']}",
                                     alert_type="radon_high",
@@ -4899,7 +4980,7 @@ async def airthings_poller_loop():
                                         "Appareil": d.get("name"),
                                         "Emplacement": loc_name,
                                         "Radon (Court terme)": f"{radon_bq:.0f} Bq/m³ ({radon_pci} pCi/L)",
-                                        "Radon (Long terme)": f"{d.get('radon_long_term_bq') or radon_bq:.0f} Bq/m³",
+                                        "Radon (Long terme)": lt_detail,
                                         "Seuil Santé Canada": "200 Bq/m³ (5.4 pCi/L)",
                                     },
                                     message=(
@@ -6834,7 +6915,7 @@ async def _evaluate_automations_now() -> list[dict]:
             active_sn=active_sn,
             tz_offset=tz_off,
             online_by_sn=online_by_sn,
-            airthings_devices=state.airthings.get_cached_devices(),
+            airthings_devices=_get_enriched_airthings_devices(),
             hilo_challenges=state.hilo.get_cached_challenges(),
             outdoor_temps=_build_outdoor_temps_map(),
         )
@@ -7774,7 +7855,7 @@ async def api_daikin_poll():
         try:
             await daikin_rules.check_and_execute_rules(
                 state.daikin,
-                airthings_devices=state.airthings.get_cached_devices(),
+                airthings_devices=_get_enriched_airthings_devices(),
                 hilo_challenges=state.hilo.get_cached_challenges(),
             )
         except Exception as re:
@@ -7892,7 +7973,7 @@ async def api_daikin_set_device_rules(device_id: str, req: Request):
             eval_res = await daikin_rules.evaluate_device_rules(
                 state.daikin,
                 dev,
-                airthings_devices=state.airthings.get_cached_devices(),
+                airthings_devices=_get_enriched_airthings_devices(),
                 hilo_challenges=state.hilo.get_cached_challenges(),
             )
             saved = daikin_rules.get_rules(clean_id)
@@ -7927,7 +8008,7 @@ async def api_daikin_evaluate_device_rules(device_id: str, req: Request):
             state.daikin,
             dev,
             force_apply=force_apply,
-            airthings_devices=state.airthings.get_cached_devices(),
+            airthings_devices=_get_enriched_airthings_devices(),
             hilo_challenges=state.hilo.get_cached_challenges(),
         )
         schedule_broadcast_status("telemetry")
@@ -8181,7 +8262,7 @@ async def api_hilo_poll(location_id: str | None = None):
         try:
             await daikin_rules.check_and_execute_rules(
                 state.daikin,
-                airthings_devices=state.airthings.get_cached_devices(),
+                airthings_devices=_get_enriched_airthings_devices(),
                 hilo_challenges=challenges or state.hilo.get_cached_challenges(),
             )
         except Exception as e:
@@ -8194,7 +8275,7 @@ async def api_hilo_poll(location_id: str | None = None):
             active_sn=active_sn,
             tz_offset=tz_off,
             online_by_sn=online_by_sn,
-            airthings_devices=state.airthings.get_cached_devices(),
+            airthings_devices=_get_enriched_airthings_devices(),
             hilo_challenges=challenges or state.hilo.get_cached_challenges(),
             outdoor_temps=_build_outdoor_temps_map(),
         )
@@ -8833,7 +8914,7 @@ async def api_airthings_creds_save(req: Request):
     if not ok_save:
         raise HTTPException(500, "Échec de l'enregistrement des identifiants Airthings")
 
-    devs = await state.airthings.poll_all_locations()
+    devs = _enrich_airthings_devices(await state.airthings.poll_all_locations(), force_refresh=True)
     now = time.time()
     for d in devs:
         state.energy.upsert_device(
@@ -8845,6 +8926,8 @@ async def api_airthings_creds_save(req: Request):
             location_id=d.get("location_id"),
         )
         state.energy.record_airthings_sensor(d["device_sn"], now, d)
+        if d.get("radon_long_term_source") == "short_term_fallback":
+            _AIRTHINGS_LT_CACHE.pop(d["device_sn"], None)
     schedule_broadcast_status("telemetry")
 
     return {
@@ -8862,6 +8945,7 @@ async def api_airthings_creds_delete(location_id: str | None = None):
     if not airthings_creds.has_credentials():
         state.airthings._devices_by_id.clear()
         state.airthings._tokens.clear()
+        _AIRTHINGS_LT_CACHE.clear()
     schedule_broadcast_status("telemetry")
     return {"ok": True}
 
@@ -8874,7 +8958,7 @@ async def api_airthings_devices(location_id: str | None = None):
             await state.airthings.poll_all_locations()
         except Exception as e:
             log.warning("api_airthings_devices fallback poll failed: %s", e)
-    devs = state.airthings.get_cached_devices(location_id)
+    devs = _get_enriched_airthings_devices(location_id)
     return {
         "devices": devs,
         "count": len(devs),
@@ -8887,7 +8971,7 @@ async def api_airthings_devices(location_id: str | None = None):
 async def api_airthings_poll():
     if not airthings_creds.has_credentials():
         raise HTTPException(400, "Aucun compte Airthings configuré")
-    devs = await state.airthings.poll_all_locations()
+    devs = _enrich_airthings_devices(await state.airthings.poll_all_locations(), force_refresh=True)
     now = time.time()
     for d in devs:
         state.energy.upsert_device(
@@ -8899,6 +8983,8 @@ async def api_airthings_poll():
             location_id=d.get("location_id"),
         )
         state.energy.record_airthings_sensor(d["device_sn"], now, d)
+        if d.get("radon_long_term_source") == "short_term_fallback":
+            _AIRTHINGS_LT_CACHE.pop(d["device_sn"], None)
     if daikin_creds.has_credentials():
         try:
             await daikin_rules.check_and_execute_rules(
@@ -8954,11 +9040,32 @@ def api_airthings_device_history(device_sn: str, hours: int = 24, step_s: int | 
         eff_step_s = 300 if hours <= 48 else (900 if hours <= 24 * 7 else 3600)
     else:
         eff_step_s = max(60, min(int(step_s), 3600))
-    pts = state.energy.airthings_history(clean_sn, hours=hours, step_s=eff_step_s)
+    cached_dev = next(
+        (d for d in state.airthings.get_cached_devices() if d.get("device_sn") == clean_sn),
+        None,
+    )
+    if cached_dev is not None and cached_dev.get("has_native_long_term") is False:
+        compute_long_term: bool | None = True
+    elif cached_dev is not None and cached_dev.get("has_native_long_term") is True:
+        compute_long_term = False
+    else:
+        compute_long_term = None
+    pts = state.energy.airthings_history(
+        clean_sn,
+        hours=hours,
+        step_s=eff_step_s,
+        compute_long_term=compute_long_term,
+    )
+    lt_source = (
+        pts[0].get("radon_long_term_source")
+        if pts
+        else ("computed" if compute_long_term is True else ("native" if compute_long_term is False else None))
+    )
     return {
         "device_sn": clean_sn,
         "hours": hours,
         "step_s": eff_step_s,
+        "radon_long_term_source": lt_source,
         "history": pts,
         "samples": pts,
     }
