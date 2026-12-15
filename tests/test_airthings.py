@@ -139,29 +139,36 @@ def test_energy_db_airthings_long_term_radon_and_computed_history(tmp_path):
             "battery_pct": 96,
         }
 
-    # Out-of-window sample (>365 days ago) must be excluded from 365d average
-    db.record_airthings_sensor(sn, now - 400 * 86400, _make_sample(999.0))
-    # In-window samples across 10 days (simulate legacy duplicated state_json);
+    # Out-of-window sample (>30 days ago) must be excluded from 30d rolling average
+    db.record_airthings_sensor(sn, now - 35 * 86400, _make_sample(999.0))
+    # In-window samples across 20 days (simulate legacy duplicated state_json);
     # reset _last between multi-day jumps because record() skips dt > MAX_GAP_S.
     db._last.pop(sn, None)
-    db.record_airthings_sensor(sn, now - 10 * 86400, _make_sample(60.0))
+    db.record_airthings_sensor(sn, now - 20 * 86400, _make_sample(60.0))
     db._last.pop(sn, None)
-    db.record_airthings_sensor(sn, now - 5 * 86400, _make_sample(80.0))
+    db.record_airthings_sensor(sn, now - 10 * 86400, _make_sample(80.0))
     db._last.pop(sn, None)
     db.record_airthings_sensor(sn, now - 60, _make_sample(120.0, lt_bq=120.0))
 
-    lt = db.airthings_long_term_radon(sn, max_days=365)
+    lt = db.airthings_long_term_radon(sn)
     assert lt is not None
     assert lt["sample_count"] == 3
     assert lt["avg_bq"] == 86.7
     assert lt["avg_pci"] == 2.34
-    assert lt["span_days"] == 10.0
+    assert lt["span_days"] == 20.0
 
     hist_computed = db.airthings_history(sn, hours=24, compute_long_term=True)
     assert len(hist_computed) == 1
     assert hist_computed[0]["radon_short_term_bq"] == 120.0
     assert hist_computed[0]["radon_long_term_bq"] == 86.7
     assert hist_computed[0]["radon_long_term_source"] == "computed"
+
+    # Verify sliding 30-day window eviction across 30d history:
+    # the point 20 days ago includes the 35-day-old sample, while the latest point evicts it.
+    hist_30d = db.airthings_history(sn, hours=24 * 30, step_s=3600, compute_long_term=True)
+    assert len(hist_30d) == 3
+    assert hist_30d[0]["radon_long_term_bq"] == 529.5
+    assert hist_30d[-1]["radon_long_term_bq"] == 86.7
 
     hist_auto = db.airthings_history(sn, hours=24)
     assert len(hist_auto) == 1
@@ -183,6 +190,14 @@ def test_server_enrich_airthings_devices(monkeypatch, tmp_path):
 
     now = int(time.time())
     sn_non_native = "airthings_2989031509"
+    # Outside 30-day rolling window -> must be excluded by _enrich_airthings_devices
+    db.record_airthings_sensor(sn_non_native, now - 40 * 86400, {
+        "radon_short_term_bq": 500.0,
+        "radon_long_term_bq": None,
+        "has_native_long_term": False,
+        "radon_status": "high",
+    })
+    db._last.pop(sn_non_native, None)
     db.record_airthings_sensor(sn_non_native, now - 10 * 86400, {
         "radon_short_term_bq": 60.0,
         "radon_long_term_bq": None,

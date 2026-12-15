@@ -25702,7 +25702,7 @@ async function renderAirthingsTab(force = false) {
     }
     if (kpiLongSub) {
       kpiLongSub.textContent = ltSpan
-        ? `Moyenne cumulative ${ltSpan} (${secStr})`
+        ? `Moyenne glissante ${ltSpan} (${secStr})`
         : `Moyenne long terme (${secStr})`;
     }
   } else {
@@ -25774,7 +25774,7 @@ async function renderAirthingsTab(force = false) {
     const longPrimary = formatRadonValue(d.radon_long_term_bq, d.radon_long_term_pci, true);
     const ltSpan = formatRadonLongTermSpan(d);
     const ltTitle = d.radon_long_term_source === 'computed'
-      ? "Moyenne cumulative calculée par Vigie sur l'historique enregistré (l'API Airthings ne fournit pas de moyenne long terme pour ce modèle)."
+      ? "Moyenne glissante sur les 30 derniers jours calculée par Vigie sur l'historique enregistré (l'API Airthings ne fournit pas de moyenne long terme pour ce modèle)."
       : '';
     const locId = (d.location_id || 'maison').toLowerCase();
     const hasDaikinAtLoc = allDaikinDevs.some(dk => (dk.location_id || 'maison').toLowerCase() === locId);
@@ -26026,7 +26026,7 @@ function drawAirthingsHistoryChart(samples) {
   ctx.font = '10.5px sans-serif';
   ctx.textAlign = 'right';
   ctx.fillStyle = '#f59e0b';
-  const ltLeg = isComputedLt ? '— Long terme (cumul.)' : '— Long terme';
+  const ltLeg = isComputedLt ? '— Long terme (30 j)' : '— Long terme';
   ctx.fillText(ltLeg, w - padR, 15);
   const ltLegW = ctx.measureText(ltLeg).width + 14;
   ctx.fillStyle = '#ef4444';
@@ -26127,7 +26127,7 @@ function drawAirthingsHistoryChart(samples) {
     let rows = `
       <div class="cht-ts">${escapeHtml(tsStr)}</div>
       <div class="cht-row"><i style="background:#ef4444; border-radius:50%"></i> Radon 24 h : <b>${fmtR(stVal)}</b></div>
-      <div class="cht-row"><i style="background:#f59e0b; border-radius:50%"></i> Radon long terme${isComputedLt ? ' (cumul.)' : ''} : <b>${fmtR(ltVal)}</b></div>
+      <div class="cht-row"><i style="background:#f59e0b; border-radius:50%"></i> Radon long terme${isComputedLt ? ' (30 j)' : ''} : <b>${fmtR(ltVal)}</b></div>
     `;
     if (p.humidity_pct != null) {
       rows += `<div class="cht-row"><i style="background:#38bdf8; border-radius:50%"></i> Humidité : <b>${Math.round(p.humidity_pct)} %</b></div>`;

@@ -2099,10 +2099,11 @@ def _enrich_daikin_fan_runtime(devs: list[dict]) -> list[dict]:
 
 _AIRTHINGS_LT_CACHE: dict[str, tuple[float, dict | None]] = {}
 _AIRTHINGS_LT_CACHE_TTL_S = 60.0
+AIRTHINGS_LONG_TERM_DAYS = 30
 
 
 def _enrich_airthings_devices(devs: list[dict], *, force_refresh: bool = False) -> list[dict]:
-    """Shallow-copy Airthings devices and compute cumulative SQLite long-term radon when native is absent."""
+    """Shallow-copy Airthings devices and compute 30-day SQLite long-term radon when native is absent."""
     if not devs:
         return []
     energy_inst = getattr(state, "energy", None)
@@ -2125,7 +2126,7 @@ def _enrich_airthings_devices(devs: list[dict], *, force_refresh: bool = False) 
                 lt = cached[1]
             else:
                 try:
-                    lt = energy_inst.airthings_long_term_radon(sn, max_days=365)
+                    lt = energy_inst.airthings_long_term_radon(sn, max_days=AIRTHINGS_LONG_TERM_DAYS)
                     _AIRTHINGS_LT_CACHE[sn] = (now_mono, lt)
                 except Exception:
                     lt = cached[1] if cached is not None else None
@@ -9055,6 +9056,7 @@ def api_airthings_device_history(device_sn: str, hours: int = 24, step_s: int | 
         hours=hours,
         step_s=eff_step_s,
         compute_long_term=compute_long_term,
+        lt_max_days=AIRTHINGS_LONG_TERM_DAYS,
     )
     lt_source = (
         pts[0].get("radon_long_term_source")

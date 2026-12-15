@@ -1363,12 +1363,12 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
     def airthings_long_term_radon(
         self,
         device_sn: str,
-        max_days: int = 365,
+        max_days: int = 30,
     ) -> dict[str, Any] | None:
-        """Compute cumulative long-term radon average from recorded 1-minute samples."""
+        """Compute rolling 30-day long-term radon average from recorded 1-minute samples."""
         if not device_sn:
             return None
-        since = int(time.time()) - max(1, int(max_days or 365)) * 86400
+        since = int(time.time()) - max(1, int(max_days or 30)) * 86400
         with self._read_conn() as c:
             row = c.execute(
                 """SELECT AVG(battery_temp_c), MIN(bucket), MAX(bucket), COUNT(battery_temp_c)
@@ -1398,7 +1398,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         hours: int = 24,
         step_s: int | None = None,
         compute_long_term: bool | None = None,
-        lt_max_days: int = 365,
+        lt_max_days: int = 30,
     ) -> list[dict[str, Any]]:
         """Return historical time-series samples for an Airthings sensor over the last `hours` hours."""
         import json as _json
@@ -1410,6 +1410,8 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
             step_s = 60 if hours <= 48 else (300 if hours <= 24 * 7 else 900)
         else:
             step_s = max(BUCKET_S, int(step_s))
+
+        lt_window_s = max(1, int(lt_max_days or 30)) * 86400
 
         with self._read_conn() as c:
             rows = c.execute(
@@ -1425,8 +1427,6 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                           AVG(CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.voc_ppb') END) AS voc_ppb,
                           AVG(CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.pm25_ugm3') END) AS pm25_ugm3,
                           AVG(CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.pressure_hpa') END) AS pressure_hpa,
-                          SUM(battery_temp_c) AS radon_st_sum,
-                          COUNT(battery_temp_c) AS radon_st_cnt,
                           MIN(CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.has_native_long_term') END) AS min_native_lt
                    FROM samples
                    WHERE device_sn = ? AND bucket >= ?
@@ -1439,24 +1439,28 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                 use_computed_lt = bool(compute_long_term)
             else:
                 use_computed_lt = bool(rows) and (
-                    any(r[14] == 0 for r in rows) or all(r[7] is None for r in rows)
+                    any(r[12] == 0 for r in rows) or all(r[7] is None for r in rows)
                 )
 
-            run_sum = 0.0
-            run_cnt = 0
+            win_rows: list[tuple[int, float, int]] = []
             if use_computed_lt and rows:
-                lt_since = now_ts - max(1, int(lt_max_days or 365)) * 86400
-                prior = c.execute(
-                    """SELECT SUM(battery_temp_c), COUNT(battery_temp_c)
+                lt_since = since - lt_window_s
+                win_rows = c.execute(
+                    """SELECT (bucket / ?) * ? AS wb,
+                              SUM(battery_temp_c),
+                              COUNT(battery_temp_c)
                        FROM samples
-                       WHERE device_sn = ? AND bucket >= ? AND bucket < ? AND battery_temp_c IS NOT NULL""",
-                    (device_sn, lt_since, since),
-                ).fetchone()
-                if prior:
-                    run_sum = float(prior[0] or 0.0)
-                    run_cnt = int(prior[1] or 0)
+                       WHERE device_sn = ? AND bucket >= ? AND battery_temp_c IS NOT NULL
+                       GROUP BY wb
+                       ORDER BY wb ASC""",
+                    (step_s, step_s, device_sn, lt_since),
+                ).fetchall()
 
         lt_source = "computed" if use_computed_lt else "native"
+        left = 0
+        right = 0
+        win_sum = 0.0
+        win_cnt = 0
         points: list[dict[str, Any]] = []
         for (
             b,
@@ -1471,8 +1475,6 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
             voc_avg,
             pm25_avg,
             press_avg,
-            radon_st_sum,
-            radon_st_cnt,
             _min_native_lt,
         ) in rows:
             extra: dict[str, Any] = {}
@@ -1483,10 +1485,19 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                     extra = {}
             r_st = round(float(radon_st), 1) if radon_st is not None else extra.get("radon_short_term_bq")
             if use_computed_lt:
-                if radon_st_sum is not None and radon_st_cnt:
-                    run_sum += float(radon_st_sum)
-                    run_cnt += int(radon_st_cnt)
-                r_lt = round(run_sum / run_cnt, 1) if run_cnt > 0 else r_st
+                while right < len(win_rows) and win_rows[right][0] <= b:
+                    win_sum += float(win_rows[right][1])
+                    win_cnt += int(win_rows[right][2])
+                    right += 1
+                cutoff = b - lt_window_s
+                while left < right and win_rows[left][0] < cutoff:
+                    win_sum -= float(win_rows[left][1])
+                    win_cnt -= int(win_rows[left][2])
+                    left += 1
+                if win_cnt <= 0:
+                    win_cnt = 0
+                    win_sum = 0.0
+                r_lt = round(win_sum / win_cnt, 1) if win_cnt > 0 else r_st
             else:
                 r_lt = (
                     round(float(radon_lt_avg), 1)
