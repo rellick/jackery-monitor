@@ -124,3 +124,30 @@ def test_simplified_navigation_and_hq_defaults():
     presets = {p["id"]: p for p in cost.list_presets()}
     assert not presets["hq-tarif-d"].get("hidden_ui")
     assert presets["pge-ev2a"].get("hidden_ui") is True
+
+
+def test_jackery_fleet_selector_and_identity():
+    """Verify Jackery fleet switcher, location sync, and active battery identity."""
+    index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    style_css = (WEB_DIR / "style.css").read_text(encoding="utf-8")
+
+    # HTML markers
+    assert 'id="jackery-fleet-strip"' in index_html
+    assert 'id="battery-active-name"' in index_html
+    assert 'id="battery-active-loc"' in index_html
+    assert 'id="dev-location"' in index_html
+
+    # JS helpers & regression guard: applyStatus must update renderDevicePicker
+    assert "function selectJackeryDevice(" in app_js
+    assert "function ensureJackeryMatchesGlobalLocation(" in app_js
+    assert "function renderActiveBatteryIdentity(" in app_js
+    apply_idx = app_js.index("function applyStatus(")
+    apply_body = app_js[apply_idx:apply_idx + 10000]
+    assert "renderDevicePicker(" in apply_body, "applyStatus must call renderDevicePicker"
+    assert "renderActiveBatteryIdentity(" in apply_body, "applyStatus must update active battery identity"
+
+    # CSS styles
+    assert ".jackery-fleet-strip" in style_css
+    assert ".jackery-fleet-card" in style_css
+    assert ".battery-card-header" in style_css

@@ -117,7 +117,23 @@ a.brand:hover .logo-dot { transform: scale(1.15); transition: transform .15s; }
   color: var(--accent-3);
   border-color: rgba(251,191,36,.3);
 }
-.pill-source { font-family: var(--font-mono); }
+.pill-source {
+  font-family: var(--font-mono);
+  text-transform: none;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.pill-source.is-online {
+  background: rgba(74, 222, 128, 0.12);
+  border-color: rgba(74, 222, 128, 0.35);
+  color: var(--accent);
+}
+.pill-source.is-offline {
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: #fbbf24;
+}
 .pill-conn {
   text-transform: none; letter-spacing: 0;
   font-weight: 500; color: var(--text);
@@ -575,6 +591,15 @@ main {
   letter-spacing: -2px;
   line-height: 1;
 }
+@media (max-width: 768px), (hover: none) {
+  .grab-handle { display: none; }
+}
+@media (min-width: 769px) and (hover: hover) {
+  .hero-grid > [data-card] > .card-eyebrow,
+  .hero-grid > [data-card] > .battery-card-header {
+    padding-left: 24px;
+  }
+}
 .sortable-ghost {
   opacity: 0.35;
   outline: 2px dashed var(--accent);
@@ -888,12 +913,70 @@ main {
 .battery-card.discharging::after { --bat-glow: rgba(56,189,248,.16); }
 .battery-card.low::after         { --bat-glow: rgba(239,68,68,.22); }
 .battery-card > * { position: relative; z-index: 1; }
-/* Targeted overrides for the children that MUST stay absolutely
-   positioned. Each `.battery-card > .X` selector beats the generic
-   `> *` rule on specificity (0,0,2,0 vs 0,0,1,0), and z-index keeps
-   them above the radial-glow ::after. */
+/* Keep grab-handle absolutely positioned above the radial-glow ::after. */
 .battery-card > .grab-handle  { position: absolute; z-index: 5; }
-.battery-card > .eod-forecast { position: absolute; z-index: 2; }
+
+.battery-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+.battery-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.battery-identity-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.battery-active-name {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: -0.01em;
+  line-height: 1.2;
+}
+.battery-loc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.battery-eyebrow-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: .06em;
+}
+.battery-active-sub {
+  font-family: var(--font-mono);
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text-mute);
+}
+.battery-hero-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
 
 .battery-pct {
   font-family: var(--font-mono);
@@ -929,14 +1012,10 @@ main {
   box-shadow: 0 0 12px rgba(239,68,68,.5);
 }
 
-/* EOD-forecast pill: small panel top-right of battery card showing the
-   predicted SOC at midnight tonight. Refit by the forecaster hourly.
-   top is set to clear the eyebrow (CLOUD pill) by a comfortable margin
-   so the two badges don't visually collide. */
+/* EOD-forecast pill: flow-safe badge inside .battery-hero-row showing the
+   predicted SOC at next sunset/sunrise. Refit by the forecaster hourly. */
 .eod-forecast {
-  position: absolute;
-  top: 72px;
-  right: 18px;
+  position: static;
   z-index: 2;
   display: flex; flex-direction: column; align-items: flex-end;
   gap: 2px;
@@ -947,6 +1026,7 @@ main {
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   min-width: 96px;
+  margin-left: auto;
   transition: border-color .3s, background .3s;
 }
 .eod-label {
@@ -999,7 +1079,7 @@ main {
 .eod-forecast.calibrating .eod-row small { display: none; }
 .eod-forecast.calibrating { border-style: dashed; }
 @media (max-width: 600px) {
-  .eod-forecast { top: 60px; right: 12px; min-width: 84px; padding: 6px 10px; }
+  .eod-forecast { min-width: 84px; padding: 6px 10px; }
   .eod-row { font-size: 18px; }
 }
 .battery-meta {
@@ -6569,7 +6649,7 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
 
 /* Context Sub-Navigation Pills */
 .context-subnav-wrap {
-  margin-bottom: 20px;
+  margin-bottom: 16px;
 }
 
 .context-subtabs {
@@ -6580,7 +6660,11 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
   border-radius: 10px;
   overflow-x: auto;
-  scrollbar-width: thin;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.context-subtabs::-webkit-scrollbar {
+  display: none;
 }
 
 .context-subtab {
@@ -6597,6 +6681,14 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   white-space: nowrap;
 }
 
+.context-subtabs[data-subnav-for="energy-hub"] .context-subtab {
+  flex: 1 1 0;
+  text-align: center;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .context-subtab:hover {
   color: var(--text);
 }
@@ -6606,6 +6698,16 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   background: var(--accent);
   border-color: var(--accent);
   font-weight: 600;
+}
+
+@media (max-width: 600px) {
+  .context-subnav-wrap {
+    margin-bottom: 12px;
+  }
+  .context-subtab {
+    font-size: 12px;
+    padding: 6px 10px;
+  }
 }
 
 /* Urgent Alerts Banner on Home Tab */
@@ -7140,6 +7242,35 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
     grid-template-columns: repeat(2, 1fr);
   }
 }
+@media (max-width: 600px) {
+  .topbar {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .brand h1 {
+    font-size: 15px;
+  }
+  .topbar-right {
+    gap: 6px;
+    flex-wrap: nowrap;
+    min-width: 0;
+  }
+  #conn-pill,
+  .pill-hilo-live,
+  #logout {
+    white-space: nowrap;
+    flex-shrink: 0;
+    font-size: 11px;
+    padding: 4px 8px;
+  }
+  .pill-hilo-live {
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 48vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
 
 /* ============================================================
    Water Protection Tab (🛡️ Protection d'eau)
@@ -7530,32 +7661,248 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
 
 .jackery-context-bar {
   display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 12px;
-  padding: 10px 14px;
-  margin-bottom: 18px;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
   background: var(--bg-elev);
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
+}
+
+.jackery-fleet-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.jackery-fleet-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.jackery-fleet-heading {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+
+.jackery-show-all-btn {
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  color: var(--accent-2);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.jackery-show-all-btn:hover {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: var(--accent-2);
+}
+
+.jackery-bar-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  margin-left: auto;
+}
+
+.jackery-bridge-pill {
+  font-size: 11px;
+  padding: 3px 9px;
+  white-space: nowrap;
+}
+
+.jackery-reconnect-btn {
+  white-space: nowrap;
+  padding: 4px 9px;
+  font-size: 11.5px;
+}
+
+.jackery-fleet-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px;
+}
+
+.jackery-fleet-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  min-width: 0;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease, transform 0.12s ease;
+}
+.jackery-fleet-card:hover {
+  border-color: #364152;
+  background: #1f2630;
+}
+.jackery-fleet-card.is-active {
+  background: rgba(74, 222, 128, 0.08);
+  border-color: rgba(74, 222, 128, 0.6);
+  box-shadow: 0 0 0 1px rgba(74, 222, 128, 0.25), 0 4px 14px rgba(74, 222, 128, 0.12);
+}
+.jackery-fleet-card.is-offline {
+  opacity: 0.85;
+}
+.jackery-fleet-card.is-offline.is-active {
+  border-color: rgba(251, 191, 36, 0.6);
+  background: rgba(251, 191, 36, 0.07);
+  box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.22);
+}
+
+.jfc-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.jfc-name-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.jfc-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-mute);
+}
+.jfc-dot.online {
+  background: var(--accent);
+  box-shadow: 0 0 6px rgba(74, 222, 128, 0.6);
+}
+.jfc-dot.offline {
+  background: #fbbf24;
+  box-shadow: 0 0 6px rgba(251, 191, 36, 0.5);
+}
+.jfc-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.jfc-loc {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-dim);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.jfc-metrics {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.jfc-soc {
+  font-family: var(--font-mono);
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.1;
+}
+.jfc-soc.high { color: var(--accent); }
+.jfc-soc.mid  { color: var(--accent-3); }
+.jfc-soc.low  { color: var(--danger); }
+
+.jfc-power {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.jfc-power.solar       { color: var(--accent-3); }
+.jfc-power.charging    { color: var(--accent); }
+.jfc-power.discharging { color: var(--accent-2); }
+.jfc-power.offline     { color: #fbbf24; }
+.jfc-power.idle        { color: var(--text-mute); }
+
+.jfc-bar-track {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.jfc-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-3), var(--accent));
+  transition: width 0.4s ease;
+}
+.jfc-bar-fill.low {
+  background: linear-gradient(90deg, #ef4444, var(--accent-3));
+}
+
+.jackery-fleet-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px dashed var(--border);
+  font-size: 12.5px;
+  color: var(--text-dim);
 }
 
 .jackery-subtabs {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding: 3px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border-soft);
+}
+.jackery-subtabs::-webkit-scrollbar {
+  display: none;
 }
 
 .jackery-subtab {
+  flex: 0 0 auto;
   background: transparent;
   border: 1px solid transparent;
   color: var(--text-dim);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
-  padding: 6px 12px;
-  border-radius: 7px;
+  padding: 6px 11px;
+  border-radius: 6px;
   cursor: pointer;
   touch-action: manipulation;
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
@@ -7574,12 +7921,50 @@ body.device-switching .tab-panel { opacity: .45; pointer-events: none;
   font-weight: 600;
 }
 
-.jackery-bar-controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-left: auto;
+@media (max-width: 640px) {
+  .jackery-fleet-strip[data-count="1"] {
+    grid-template-columns: 1fr;
+  }
+  .jackery-fleet-strip[data-count="2"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .jackery-fleet-strip:not([data-count="1"]):not([data-count="2"]) {
+    display: flex;
+    overflow-x: auto;
+    scroll-snap-type: x proximity;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 2px;
+  }
+  .jackery-fleet-strip:not([data-count="1"]):not([data-count="2"])::-webkit-scrollbar {
+    display: none;
+  }
+  .jackery-fleet-strip:not([data-count="1"]):not([data-count="2"]) .jackery-fleet-card {
+    flex: 0 0 166px;
+    scroll-snap-align: start;
+  }
+}
+
+@media (max-width: 600px) {
+  .jackery-context-bar {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .jackery-reconnect-text {
+    display: none;
+  }
+  .jackery-reconnect-btn {
+    padding: 4px 8px;
+  }
+  .jackery-fleet-card {
+    padding: 8px 10px;
+  }
+  .jfc-name {
+    font-size: 12px;
+  }
+  .jfc-soc {
+    font-size: 15px;
+  }
 }
 
 .switch.port-readonly:not(.error) {

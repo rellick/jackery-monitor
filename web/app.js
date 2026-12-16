@@ -885,7 +885,17 @@ function _syncJackeryTopbarVisibility(tabName) {
   }
   const wrap = $('device-picker');
   if (wrap) {
-    show(wrap, isJackeryTab && _lastKnownJackeryDevices.length >= 2);
+    show(wrap, false);
+  }
+  if (isJackeryTab) {
+    const devs = lastStatus?.cloud?.devices || _lastKnownJackeryDevices;
+    const selId = lastStatus?.cloud?.selected_device_id || _lastKnownJackerySelectedId;
+    if (typeof renderDevicePicker === 'function') {
+      renderDevicePicker(devs, selId);
+    }
+    if (typeof ensureJackeryMatchesGlobalLocation === 'function') {
+      ensureJackeryMatchesGlobalLocation();
+    }
   }
 }
 
@@ -2481,7 +2491,17 @@ async function loadRules() {
 function activeJackeryDevice() {
   if (!lastStatus || !lastStatus.cloud) return null;
   const sel = lastStatus.cloud.selected_device_id;
-  return (lastStatus.cloud.devices || []).find((d) => d.device_id === sel) || null;
+  const devs = lastStatus.cloud.devices || [];
+  if (sel != null) {
+    const match = devs.find((d) => String(d.device_id) === String(sel));
+    if (match) return match;
+  }
+  const sn = lastStatus.device?.device_sn;
+  if (sn) {
+    const snMatch = devs.find((d) => d.device_sn === sn);
+    if (snMatch) return snMatch;
+  }
+  return devs[0] || null;
 }
 
 function renderRulesWithFilter() {
@@ -5862,60 +5882,305 @@ function renderBacktestResult(j) {
 }
 
 // ============================================================
-// DEVICE PICKER
+// DEVICE PICKER & JACKERY FLEET SWITCHER
 // ============================================================
-$('device-select')?.addEventListener('change', async (e) => {
-  const device_id = e.target.value;
-  if (!device_id) return;
-  _pendingViewSwitch = { id: String(device_id), until: Date.now() + 4000 };
+let _lastAutoLocSwitch = { key: '', ts: 0 };
+
+function getJackeryDeviceLocation(sn, devObj) {
+  const locList = (lastStatus && lastStatus.locations) || [];
+  const match = sn
+    ? locList.find(l => Array.isArray(l.assigned_jackerys) && l.assigned_jackerys.includes(sn))
+    : null;
+  const id = String(match ? match.id : ((devObj && devObj.location_id) || 'maison')).toLowerCase();
+  const defaultName = id === 'chalet' ? 'Chalet' : (id === 'maison' ? 'Maison' : id);
+  const name = (match && match.name) ? match.name : defaultName;
+  const icon = id === 'chalet' ? '🌲' : (id === 'maison' ? '🏠' : '📍');
+  return { id, name, icon };
+}
+
+function getJackeryDeviceTelemetry(dev) {
+  if (!dev) return null;
+  const sn = dev.device_sn;
+  const devsTele = lastStatus?.cloud?.devices_telemetry || {};
+  const entry = sn ? devsTele[sn] : null;
+  if (entry && entry.telemetry) return entry.telemetry;
+  if (lastStatus?.device?.device_sn && lastStatus.device.device_sn === sn && lastStatus.telemetry) {
+    return lastStatus.telemetry;
+  }
+  return null;
+}
+
+async function selectJackeryDevice(deviceId) {
+  if (!deviceId) return;
+  const currentId = lastStatus?.cloud?.selected_device_id;
+  if (currentId != null && String(deviceId) === String(currentId) && !_pendingViewSwitch) {
+    return;
+  }
+  _pendingViewSwitch = { id: String(deviceId), until: Date.now() + 4000 };
   setDeviceSwitching(true);
   try {
     const res = await fetch('/api/view/select_device', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ device_id }),
+      body: JSON.stringify({ device_id: String(deviceId) }),
     });
     if (res.ok) {
       const data = await res.json();
       if (data && data.status) {
-        applyStatus(data.status);
+        applyStatus(data.status, { forceDomSync: true });
       } else {
         const sr = await fetch('/api/status', { cache: 'no-store' });
-        if (sr.ok) applyStatus(await sr.json());
+        if (sr.ok) applyStatus(await sr.json(), { forceDomSync: true });
       }
+    } else {
+      _pendingViewSwitch = null;
+      setDeviceSwitching(false);
     }
   } catch (err) {
     _pendingViewSwitch = null;
     setDeviceSwitching(false);
     console.warn('view/select_device failed', err);
   }
+}
+
+function openJackeryDevice(deviceId) {
+  switchTab('live');
+  if (deviceId) {
+    const activeId = activeJackeryDevice()?.device_id ?? lastStatus?.cloud?.selected_device_id;
+    if (String(deviceId) !== String(activeId)) {
+      selectJackeryDevice(deviceId);
+    }
+  }
+}
+
+$('device-select')?.addEventListener('change', (e) => {
+  selectJackeryDevice(e.target.value);
 });
+
+function ensureJackeryMatchesGlobalLocation() {
+  if (!JACKERY_SPECIFIC_TABS.has(activeTab)) return;
+  const locFilter = (_globalLocation || 'all').toLowerCase();
+  if (locFilter === 'all' || _pendingViewSwitch) return;
+  const devices = lastStatus?.cloud?.devices || lastDevices || [];
+  if (!devices.length) return;
+  const matching = devices.filter(d => getJackeryDeviceLocation(d.device_sn, d).id === locFilter);
+  if (!matching.length) return;
+  const selectedId = lastStatus?.cloud?.selected_device_id || _lastKnownJackerySelectedId;
+  if (matching.some(d => String(d.device_id) === String(selectedId))) return;
+  const target = matching[0];
+  if (!target?.device_id) return;
+  const key = `${locFilter}:${target.device_id}`;
+  if (_lastAutoLocSwitch.key === key && (Date.now() - _lastAutoLocSwitch.ts) < 4000) return;
+  _lastAutoLocSwitch = { key, ts: Date.now() };
+  selectJackeryDevice(target.device_id);
+}
+
+function renderActiveBatteryIdentity(s) {
+  const dev = activeJackeryDevice() || s?.device || null;
+  const t = s?.telemetry || {};
+  const nameEl = $('battery-active-name');
+  const locEl = $('battery-active-loc');
+  const subEl = $('battery-active-sub');
+  const devLocEl = $('dev-location');
+  const loc = dev ? getJackeryDeviceLocation(dev.device_sn, dev) : null;
+
+  if (nameEl) {
+    nameEl.textContent = dev?.name || dev?.model_name || 'Batterie Jackery';
+  }
+  if (locEl) {
+    if (loc) {
+      locEl.textContent = `${loc.icon} ${loc.name}`;
+      locEl.hidden = false;
+    } else {
+      locEl.hidden = true;
+    }
+  }
+  if (subEl) {
+    const capWh = Number(t.capacity_wh);
+    let capStr = '';
+    if (Number.isFinite(capWh) && capWh > 0) {
+      capStr = capWh >= 1000
+        ? `${(capWh / 1000).toLocaleString('fr-CA', { maximumFractionDigits: 2 })} kWh`
+        : `${Math.round(capWh)} Wh`;
+    }
+    const snTail = dev?.device_sn ? `#${String(dev.device_sn).slice(-4)}` : '';
+    const parts = [capStr, snTail].filter(Boolean);
+    if (parts.length) {
+      subEl.textContent = `· ${parts.join(' · ')}`;
+      subEl.hidden = false;
+    } else {
+      subEl.hidden = true;
+    }
+  }
+  if (devLocEl) {
+    devLocEl.textContent = loc ? `${loc.icon} ${loc.name}` : '—';
+  }
+}
 
 function renderDevicePicker(devices, selectedId) {
   _lastKnownJackeryDevices = Array.isArray(devices) ? devices : [];
   _lastKnownJackerySelectedId = selectedId;
+
   const wrap = $('device-picker');
   const sel = $('device-select');
-  if (!wrap || !sel) return;
-  const isJackeryTab = typeof JACKERY_SPECIFIC_TABS !== 'undefined' && JACKERY_SPECIFIC_TABS.has(activeTab);
-  if (!devices || devices.length < 2) { show(wrap, false); return; }
-  show(wrap, isJackeryTab);
-  const sig = devices.map(d => `${d.device_id}:${d.online}`).join('|') + '#' + (selectedId || '');
-  if (sel.dataset.sig === sig) return;
-  sel.dataset.sig = sig;
-  sel.innerHTML = '';
-  for (const d of devices) {
-    const o = document.createElement('option');
-    o.value = d.device_id;
-    let label = d.name || d.model_name || d.device_sn || d.device_id;
-    if (d.online === false) {
-      label += ' (Hors ligne)';
+  if (wrap) show(wrap, false);
+  if (sel && _lastKnownJackeryDevices.length) {
+    const selSig = _lastKnownJackeryDevices.map(d => `${d.device_id}:${d.online}`).join('|') + '#' + (selectedId || '');
+    if (sel.dataset.sig !== selSig) {
+      sel.dataset.sig = selSig;
+      sel.innerHTML = '';
+      for (const d of _lastKnownJackeryDevices) {
+        const o = document.createElement('option');
+        o.value = d.device_id;
+        let label = d.name || d.model_name || d.device_sn || d.device_id;
+        if (d.online === false) {
+          label += ' (Hors ligne)';
+        }
+        o.textContent = label;
+        if (String(d.device_id) === String(selectedId)) o.selected = true;
+        sel.appendChild(o);
+      }
     }
-    o.textContent = label;
-    if (d.device_id === selectedId) o.selected = true;
-    sel.appendChild(o);
+  }
+
+  const headingEl = $('jackery-fleet-heading');
+  const showAllBtn = $('jackery-show-all-btn');
+  const strip = $('jackery-fleet-strip');
+  const emptyEl = $('jackery-fleet-empty');
+  if (!strip) return;
+
+  const locFilter = (_globalLocation || 'all').toLowerCase();
+  const visibleDevs = locFilter === 'all'
+    ? _lastKnownJackeryDevices
+    : _lastKnownJackeryDevices.filter(d => getJackeryDeviceLocation(d.device_sn, d).id === locFilter);
+
+  if (headingEl) {
+    if (locFilter === 'all') {
+      headingEl.textContent = `Batteries Jackery (${_lastKnownJackeryDevices.length})`;
+      if (showAllBtn) showAllBtn.hidden = true;
+    } else {
+      const locMatch = ((lastStatus && lastStatus.locations) || []).find(
+        l => String(l.id || '').toLowerCase() === locFilter
+      );
+      const locLabel = locMatch?.name || (locFilter === 'chalet' ? 'Chalet' : (locFilter === 'maison' ? 'Maison' : locFilter));
+      const locIcon = locFilter === 'chalet' ? '🌲' : (locFilter === 'maison' ? '🏠' : '📍');
+      headingEl.textContent = `${locIcon} ${locLabel} · ${visibleDevs.length} batterie${visibleDevs.length > 1 ? 's' : ''}`;
+      if (showAllBtn) {
+        const hasHidden = _lastKnownJackeryDevices.length > visibleDevs.length;
+        showAllBtn.hidden = !hasHidden;
+        if (hasHidden) showAllBtn.textContent = `Voir les ${_lastKnownJackeryDevices.length}`;
+      }
+    }
+  }
+
+  if (_lastKnownJackeryDevices.length > 0 && visibleDevs.length === 0) {
+    strip.hidden = true;
+    strip.dataset.sig = '';
+    if (emptyEl) {
+      emptyEl.hidden = false;
+      emptyEl.innerHTML = '<span>Aucune batterie Jackery assignée à ce lieu.</span><button type="button" class="btn btn-ghost btn-tiny" onclick="setGlobalLocation(\'all\')">Voir toutes les batteries</button>';
+    }
+    return;
+  }
+
+  if (emptyEl) emptyEl.hidden = true;
+  if (!visibleDevs.length) {
+    strip.hidden = true;
+    strip.dataset.sig = '';
+    strip.innerHTML = '';
+    return;
+  }
+
+  strip.hidden = false;
+  strip.dataset.count = String(visibleDevs.length);
+
+  const sigParts = [locFilter, String(selectedId || '')];
+  const cardsData = visibleDevs.map(d => {
+    const t = getJackeryDeviceTelemetry(d) || {};
+    const isOffline = (d.online === false) || (t.device_online === false);
+    const isActive = selectedId != null
+      ? String(d.device_id) === String(selectedId)
+      : (d.device_sn && lastStatus?.device?.device_sn === d.device_sn);
+    const loc = getJackeryDeviceLocation(d.device_sn, d);
+    const label = d.name || d.model_name || d.device_sn || d.device_id;
+    const rawSoc = t.system_soc_pct ?? t.battery_percent;
+    const socNum = rawSoc != null && Number.isFinite(Number(rawSoc)) ? Number(rawSoc) : null;
+    const socRounded = socNum != null ? Math.round(socNum) : '';
+    const inW = Math.round(Number(t.input_power_w ?? t.ac_input_w ?? 0));
+    const solarW = Math.round(Number(t.solar_input_w ?? 0));
+    const outW = Math.round(Number(t.output_power_w ?? t.ac_output_w ?? 0));
+    sigParts.push(`${d.device_id}:${label}:${loc.id}:${isOffline ? 0 : 1}:${socRounded}:${inW}:${solarW}:${outW}`);
+    return { d, isOffline, isActive, loc, label, socNum, inW, solarW, outW };
+  });
+
+  const sig = sigParts.join('|');
+  if (strip.dataset.sig === sig || _isContainerPointerBusy(strip)) return;
+  const prevSelectedId = strip.dataset.selectedId || '';
+  const selectionChanged = prevSelectedId !== String(selectedId || '');
+  strip.dataset.sig = sig;
+  strip.dataset.selectedId = String(selectedId || '');
+
+  strip.innerHTML = cardsData.map(({ d, isOffline, isActive, loc, label, socNum, inW, solarW, outW }) => {
+    const socPctClamped = socNum != null ? Math.max(0, Math.min(100, Math.round(socNum))) : 0;
+    const socClass = socNum == null ? '' : (socNum <= 20 ? 'low' : (socNum <= 50 ? 'mid' : 'high'));
+    let powerText = 'En veille';
+    let powerClass = 'idle';
+    if (isOffline) {
+      powerText = 'Hors ligne';
+      powerClass = 'offline';
+    } else if (solarW > 5 && outW > 5) {
+      powerText = `☀ ${solarW} W · ↓ ${outW} W`;
+      powerClass = 'solar';
+    } else if (solarW > 5) {
+      powerText = `☀ +${solarW} W`;
+      powerClass = 'solar';
+    } else if (inW > outW + 10) {
+      powerText = `⚡ +${inW - outW} W`;
+      powerClass = 'charging';
+    } else if (inW > 10 && outW > 10) {
+      powerText = `⚡ ${inW} W · ↓ ${outW} W`;
+      powerClass = 'charging';
+    } else if (outW > 0) {
+      powerText = `↓ ${outW} W`;
+      powerClass = 'discharging';
+    }
+    return `
+      <button type="button" class="jackery-fleet-card ${isActive ? 'is-active' : ''} ${isOffline ? 'is-offline' : ''}" role="option" aria-selected="${isActive ? 'true' : 'false'}" data-device-id="${escapeHtml(String(d.device_id))}">
+        <div class="jfc-top">
+          <span class="jfc-name-wrap">
+            <span class="jfc-dot ${isOffline ? 'offline' : 'online'}"></span>
+            <span class="jfc-name">${escapeHtml(label)}</span>
+          </span>
+          <span class="jfc-loc">${loc.icon} ${escapeHtml(loc.name)}</span>
+        </div>
+        <div class="jfc-metrics">
+          <span class="jfc-soc ${socClass}">${socNum != null ? `${Math.round(socNum)} %` : '—'}</span>
+          <span class="jfc-power ${powerClass}">${powerText}</span>
+        </div>
+        <div class="jfc-bar-track"><span class="jfc-bar-fill ${socClass}" style="width:${socPctClamped}%"></span></div>
+      </button>
+    `;
+  }).join('');
+
+  if (selectionChanged) {
+    const activeCard = strip.querySelector('.jackery-fleet-card.is-active');
+    if (activeCard && typeof activeCard.scrollIntoView === 'function') {
+      try {
+        activeCard.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+      } catch (_) {}
+    }
   }
 }
+
+$('jackery-fleet-strip')?.addEventListener('click', (e) => {
+  const card = e.target.closest('.jackery-fleet-card');
+  if (!card || !card.dataset.deviceId) return;
+  selectJackeryDevice(card.dataset.deviceId);
+});
+
+$('jackery-show-all-btn')?.addEventListener('click', () => {
+  if (typeof setGlobalLocation === 'function') setGlobalLocation('all');
+});
 
 // ============================================================
 // SINOPÉ SMART CLIMATE & LOADS TAB
@@ -17203,7 +17468,7 @@ function applyStatus(s, opts = {}) {
           ? `Batterie déconnectée du Wi-Fi à ${new Date(offTs * 1000).toLocaleTimeString('fr-CA')} (${offAgo})`
           : 'La batterie est hors ligne (Wi-Fi déconnecté)';
       } else {
-        jBridgePill.textContent = '● Pont Jackery actif';
+        jBridgePill.textContent = '● Pont actif';
         jBridgePill.style.color = 'var(--accent, #10b981)';
         jBridgePill.title = 'Connecté au pont infonuagique Jackery';
       }
@@ -17220,6 +17485,39 @@ function applyStatus(s, opts = {}) {
       jBridgePill.style.color = 'var(--text-dim, #94a3b8)';
       jBridgePill.title = '';
     }
+  }
+
+  // Devices switcher & active battery identity
+  const devices = s.cloud?.devices || [];
+  const selectedId = s.cloud?.selected_device_id;
+  lastDevices = devices;
+  renderDevicePicker(devices, selectedId);
+  ensureJackeryMatchesGlobalLocation();
+  renderActiveBatteryIdentity(s);
+
+  // Source / Online badges on Live & Device tabs
+  let badgeText = s.source ? s.source.toUpperCase() : '—';
+  let badgeState = '';
+  if (s.connection_status === 'connected') {
+    if (isDeviceOffline) {
+      badgeText = '○ Hors ligne';
+      badgeState = 'is-offline';
+    } else {
+      badgeText = '● En ligne';
+      badgeState = 'is-online';
+    }
+  } else if (badgeText === 'CLOUD') {
+    badgeText = 'Infonuagique';
+  }
+  for (const badgeId of ['source-badge', 'source-badge-2']) {
+    const el = $(badgeId);
+    if (!el) continue;
+    el.textContent = badgeText;
+    el.classList.toggle('is-online', badgeState === 'is-online');
+    el.classList.toggle('is-offline', badgeState === 'is-offline');
+    el.title = isDeviceOffline
+      ? (offAgo ? `Hors ligne (${offAgo})` : 'Batterie hors ligne')
+      : 'Connecté via le nuage Jackery';
   }
 
   // Telemetry + Live tab DOM updates (gated to activeTab === 'live')
@@ -22745,6 +23043,10 @@ function setGlobalLocation(loc) {
   else if (activeTab === 'kasa') renderKasaTab(false);
   else if (activeTab === 'wemo') renderWemoTab(false);
   else if (activeTab === 'automation') renderUnifiedSchedulesTab();
+  else if (JACKERY_SPECIFIC_TABS.has(activeTab)) {
+    renderDevicePicker(lastStatus?.cloud?.devices || lastDevices || [], lastStatus?.cloud?.selected_device_id || _lastKnownJackerySelectedId);
+    ensureJackeryMatchesGlobalLocation();
+  }
 }
 
 document.querySelectorAll('.global-loc-pill').forEach(btn => {
@@ -23778,6 +24080,7 @@ function renderHomeOverviewTab() {
           tele = lastStatus.telemetry;
         }
         return {
+          device_id: d.device_id,
           sn,
           name: d.name || d.model_name || `Jackery ${sn ? sn.slice(-4) : ''}`,
           location_id: locId,
@@ -23787,6 +24090,7 @@ function renderHomeOverviewTab() {
     } else if (lastStatus && lastStatus.telemetry && Object.keys(lastStatus.telemetry).length > 0) {
       const devInfo = lastStatus.device || {};
       jackeryDevs = [{
+        device_id: lastStatus.cloud?.selected_device_id || devInfo.device_id || null,
         sn: devInfo.device_sn || 'jackery',
         name: devInfo.name || 'Batterie Jackery',
         location_id: 'maison',
@@ -23803,7 +24107,10 @@ function renderHomeOverviewTab() {
         const inW = Math.round(Number(t.ac_input_w != null ? t.ac_input_w : (t.input_power_w || 0)));
         const chargeW = Math.max(0, inW - outW);
         const chargeStr = chargeW > 0 ? ` · Recharge ${chargeW} W` : (inW > 0 ? ' · Secteur (maintien)' : ' · Sur batterie');
-        items.push(`🔋 <strong>${escapeHtml(b.name)} :</strong> SOC <b>${soc}</b> · Sortie <b>${outW} W</b>${chargeStr}`);
+        const openBtn = b.device_id
+          ? ` <button type="button" class="btn btn-ghost btn-tiny" onclick="openJackeryDevice('${escapeHtml(String(b.device_id))}')" style="margin-left:6px; padding:2px 8px; font-size:11px;">Ouvrir &rarr;</button>`
+          : '';
+        items.push(`🔋 <strong>${escapeHtml(b.name)} :</strong> SOC <b>${soc}</b> · Sortie <b>${outW} W</b>${chargeStr}${openBtn}`);
       }
     });
 

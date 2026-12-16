@@ -8,7 +8,7 @@
  */
 
 // Bump this whenever the static-shell semantics change.
-const CACHE = 'vigie-shell-v22';
+const CACHE = 'vigie-shell-v23';
 const SHELL = [
   '/',
   '/static/style.css',

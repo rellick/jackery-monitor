@@ -21,7 +21,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
   <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" /></noscript>
-  <link rel="stylesheet" href="/static/style.css?v=15" />
+  <link rel="stylesheet" href="/static/style.css?v=16" />
 </head>
 <body>
   <!-- =============== JACKERY CLOUD MODAL (OPTIONAL / DISMISSIBLE) =============== -->
@@ -115,7 +115,7 @@
 
       <!-- Energy & Batteries Sub-tabs -->
       <div class="context-subtabs" data-subnav-for="energy-hub" hidden>
-        <button type="button" class="context-subtab on" data-subtab="hilo">⚡ Compteur Hydro-Québec &amp; Répartition</button>
+        <button type="button" class="context-subtab on" data-subtab="hilo">⚡ Compteur &amp; Répartition</button>
         <button type="button" class="context-subtab" data-subtab="live">🔋 Batteries &amp; Solaire</button>
       </div>
 
@@ -127,26 +127,36 @@
       </div>
     </div>
 
-    <!-- Cohesive Jackery Batteries Toolbar & Sub-views (shown whenever viewing any Jackery battery tab) -->
-    <div id="jackery-context-bar" class="jackery-context-bar card" hidden>
+    <!-- Cohesive Jackery Batteries Toolbar, Fleet Switcher & Sub-views -->
+    <div id="jackery-context-bar" class="jackery-context-bar" hidden>
+      <div class="jackery-fleet-header">
+        <div class="jackery-fleet-title-group">
+          <span class="jackery-fleet-heading" id="jackery-fleet-heading">Batteries Jackery</span>
+          <button type="button" id="jackery-show-all-btn" class="jackery-show-all-btn" hidden title="Afficher les batteries de tous les lieux">Voir tout</button>
+        </div>
+        <div class="jackery-bar-controls">
+          <label id="device-picker" class="device-picker" hidden>
+            <span class="dp-label">Batterie</span>
+            <select id="device-select" class="device-select"></select>
+          </label>
+          <span id="switch-pill" class="pill switch-pill" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <span>chargement…</span>
+          </span>
+          <span id="jackery-bridge-pill" class="pill pill-source jackery-bridge-pill" hidden>—</span>
+          <button id="reconnect" class="btn btn-ghost btn-tiny jackery-reconnect-btn" type="button" title="Relancer la connexion au pont Jackery" aria-label="Reconnecter au pont Jackery">🔄<span class="jackery-reconnect-text"> Reconnecter</span></button>
+        </div>
+      </div>
+
+      <div id="jackery-fleet-strip" class="jackery-fleet-strip" role="listbox" aria-label="Sélectionner une batterie Jackery"></div>
+      <div id="jackery-fleet-empty" class="jackery-fleet-empty" hidden></div>
+
       <div class="jackery-subtabs" role="tablist" aria-label="Vues Batteries Jackery">
         <button type="button" class="jackery-subtab on" data-jtab="live">⚡ En direct</button>
         <button type="button" class="jackery-subtab" data-jtab="energy">📊 Historique</button>
-        <button type="button" class="jackery-subtab" data-jtab="cost">💰 Arbitrage &amp; Coûts</button>
-        <button type="button" class="jackery-subtab" data-jtab="forecast">☀️ Prévisions solaires</button>
-        <button type="button" class="jackery-subtab" data-jtab="device">🛠️ Réglages batterie</button>
-      </div>
-      <div class="jackery-bar-controls">
-        <label id="device-picker" class="device-picker" hidden>
-          <span class="dp-label">Batterie</span>
-          <select id="device-select" class="device-select"></select>
-        </label>
-        <span id="switch-pill" class="pill switch-pill" hidden>
-          <span class="spinner" aria-hidden="true"></span>
-          <span>chargement…</span>
-        </span>
-        <span id="jackery-bridge-pill" class="pill pill-source" hidden>—</span>
-        <button id="reconnect" class="btn btn-ghost btn-tiny" type="button" title="Relancer la connexion au pont Jackery">🔄 Reconnecter</button>
+        <button type="button" class="jackery-subtab" data-jtab="cost">💰 Coûts</button>
+        <button type="button" class="jackery-subtab" data-jtab="forecast">☀️ Solaire</button>
+        <button type="button" class="jackery-subtab" data-jtab="device">🛠️ Réglages</button>
       </div>
     </div>
 
@@ -295,19 +305,30 @@
 
         <section id="battery-card" class="card battery-card has-accent" data-card="battery">
           <span class="grab-handle" aria-label="Glisser pour réorganiser" title="Glisser pour réorganiser"></span>
-          <div class="card-eyebrow">
-            <span>État de charge</span>
+          <div class="battery-card-header">
+            <div class="battery-identity">
+              <div class="battery-identity-row">
+                <span id="battery-active-name" class="battery-active-name">Batterie Jackery</span>
+                <span id="battery-active-loc" class="battery-loc-chip" hidden></span>
+              </div>
+              <div class="battery-eyebrow-sub">
+                <span>État de charge</span>
+                <span id="battery-active-sub" class="battery-active-sub" hidden></span>
+              </div>
+            </div>
             <span id="source-badge" class="pill pill-source">—</span>
           </div>
-          <div id="eod-forecast" class="eod-forecast" hidden title="État de charge prévu au prochain coucher ou lever du soleil. Recalculé aux 30 min.">
-            <span class="eod-label">—</span>
-            <span class="eod-row">
-              <span id="eod-trend" class="eod-trend"></span>
-              <span id="eod-pct">—</span><small>%</small>
-            </span>
-          </div>
-          <div class="battery-pct">
-            <span id="battery-pct">—</span><small>%</small>
+          <div class="battery-hero-row">
+            <div class="battery-pct">
+              <span id="battery-pct">—</span><small>%</small>
+            </div>
+            <div id="eod-forecast" class="eod-forecast" hidden title="État de charge prévu au prochain coucher ou lever du soleil. Recalculé aux 30 min.">
+              <span class="eod-label">—</span>
+              <span class="eod-row">
+                <span id="eod-trend" class="eod-trend"></span>
+                <span id="eod-pct">—</span><small>%</small>
+              </span>
+            </div>
           </div>
           <div class="battery-bar">
             <div id="battery-bar-fill" class="battery-bar-fill"></div>
@@ -1671,6 +1692,7 @@
         </div>
         <dl>
           <dt>Nom</dt><dd id="dev-name">—</dd>
+          <dt>Emplacement</dt><dd id="dev-location">—</dd>
           <dt>Modèle</dt><dd id="dev-model">—</dd>
           <dt>Numéro de série</dt><dd id="dev-sn">—</dd>
           <dt>Wi-Fi / État</dt><dd id="dev-wifi-status">—</dd>
@@ -3999,6 +4021,6 @@
   </footer>
 
   <script defer src="/static/sortable.min.js"></script>
-  <script defer src="/static/app.js?v=26"></script>
+  <script defer src="/static/app.js?v=27"></script>
 </body>
 </html>
