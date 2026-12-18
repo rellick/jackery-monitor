@@ -531,5 +531,100 @@ def test_record_thermostat_preserves_duty_and_state_json(db):
     assert "duty_pct" in (r.get("state_json") or "")
 
 
+def test_record_thinq_refrigeration_integrates_15min_polls(db):
+    from energy_db import THINQ_REFRIGERATION_MAX_GAP_S
+    from thinq_client import INTERVAL_REFRIGERATION
+
+    assert THINQ_REFRIGERATION_MAX_GAP_S >= INTERVAL_REFRIGERATION + 60
+
+    sn = "thinq_maison_fridge_15min"
+    db.upsert_device(sn, "Réfrigérateur", brand="thinq", device_type="refrigeration", location_id="maison")
+    t0 = (int(time.time()) - 7200) // 60 * 60
+    norm_fridge = {
+        "category": "refrigeration",
+        "online": True,
+        "fridge_temp_c": 3.0,
+        "freezer_temp_c": -17.8,
+        "express_freeze": False,
+        "door_opened": False,
+        "eco_friendly": True,
+    }
+
+    # Three routine 15-min polls (plus 20s coordinator jitter on the third)
+    t1 = t0 + 900
+    t2 = t0 + 1820
+    db.record_thinq_appliance(sn, t0, norm_fridge)
+    db.record_thinq_appliance(sn, t1, norm_fridge)
+    db.record_thinq_appliance(sn, t2, norm_fridge)
+
+    expected_initial_wh = 45.0 * (900 + 920) / 3600.0
+    assert db.totals(sn)["lifetime"]["output_wh"] == pytest.approx(expected_initial_wh, rel=1e-3)
+    with db._conn() as c:
+        buckets = [
+            r[0]
+            for r in c.execute(
+                "SELECT bucket FROM samples WHERE device_sn = ? ORDER BY bucket",
+                (sn,),
+            ).fetchall()
+        ]
+    assert buckets == [t0, t1, (t2 // 60) * 60]
+
+    # Gap exceeding THINQ_REFRIGERATION_MAX_GAP_S writes a 0-Wh starting point without extrapolating
+    t3 = t2 + 1500
+    db.record_thinq_appliance(sn, t3, norm_fridge)
+    assert db.totals(sn)["lifetime"]["output_wh"] == pytest.approx(expected_initial_wh, rel=1e-3)
+    b3 = (t3 // 60) * 60
+    with db._conn() as c:
+        row3 = c.execute(
+            "SELECT output_wh, last_output_w FROM samples WHERE device_sn = ? AND bucket = ?",
+            (sn, b3),
+        ).fetchone()
+    assert row3 is not None
+    assert row3[0] == 0.0
+    assert row3[1] == 45
+
+    # Next poll 900s later resumes integrating from the post-gap starting point
+    t4 = t3 + 900
+    db.record_thinq_appliance(sn, t4, norm_fridge)
+    assert db.totals(sn)["lifetime"]["output_wh"] == pytest.approx(
+        expected_initial_wh + (45.0 * 900 / 3600.0),
+        rel=1e-3,
+    )
+
+
+def test_record_gap_writes_starting_point_without_extrapolating(db):
+    sn = "TEST-GAP-START"
+    db.upsert_device(sn, "Test Gap", brand="jackery", device_type="battery")
+    t0 = (int(time.time()) - 7200) // 60 * 60
+
+    db.record(sn, t0, input_w=0, output_w=100)
+    db.record(sn, t0 + 60, input_w=0, output_w=100)
+    # 900s gap (> MAX_GAP_S = 600): must record a fresh 0-Wh starting point
+    db.record(sn, t0 + 960, input_w=0, output_w=500)
+    with db._conn() as c:
+        gap_row = c.execute(
+            "SELECT output_wh, last_output_w FROM samples WHERE device_sn = ? AND bucket = ?",
+            (sn, t0 + 960),
+        ).fetchone()
+    assert gap_row is not None
+    assert gap_row[0] == 0.0
+    assert gap_row[1] == 500
+
+    db.record(sn, t0 + 1020, input_w=0, output_w=500)
+    assert db.totals(sn)["lifetime"]["output_wh"] == pytest.approx(
+        (100.0 * 60 + 500.0 * 60) / 3600.0,
+        rel=1e-3,
+    )
+
+    # Out-of-order call must be ignored and must not corrupt _last for subsequent readings
+    db.record(sn, t0 + 990, input_w=0, output_w=999)
+    db.record(sn, t0 + 1080, input_w=0, output_w=500)
+    assert db.totals(sn)["lifetime"]["output_wh"] == pytest.approx(
+        (100.0 * 60 + 500.0 * 60 + 500.0 * 60) / 3600.0,
+        rel=1e-3,
+    )
+
+
+
 
 

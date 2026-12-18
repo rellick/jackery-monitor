@@ -69,6 +69,11 @@ DEFAULT_DB = (
 # (don't extrapolate; just record the new sample as a fresh starting point).
 MAX_GAP_S = 600
 
+# ThinQ refrigeration polls every 15 min (thinq_client.INTERVAL_REFRIGERATION = 900s)
+# to stay within LG API rate limits; allow 20 min gap headroom before treating
+# a refrigeration reading as a discontinuity.
+THINQ_REFRIGERATION_MAX_GAP_S = 1200
+
 # Aggregation bucket size in seconds (60 = per-minute)
 BUCKET_S = 60
 
@@ -651,7 +656,8 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                 battery_temp_c: float | None = None,
                 outdoor_temp_c: float | None = None,
                 equipment_status: int | None = None,
-                state_json: str | None = None) -> None:
+                state_json: str | None = None,
+                max_gap_s: float = MAX_GAP_S) -> None:
         """Integrate (input_w, output_w, solar_w, ac_input_w, diverted_w)
         since last reading for this device.
 
@@ -672,10 +678,13 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         if not device_sn:
             return
         prev = self._last.get(device_sn)
+        if prev is not None and ts <= prev[0]:
+            return
         self._last[device_sn] = (ts, float(input_w), float(output_w),
                                   float(solar_w), float(ac_input_w),
                                   float(solar_charge_diverted_w))
-        if prev is None:
+        gap_limit = MAX_GAP_S if max_gap_s is None else float(max_gap_s)
+        if prev is None or (ts - prev[0]) > gap_limit:
             bucket = int(ts // BUCKET_S) * BUCKET_S
             with self._internal_conn() as c:
                 c.execute(
@@ -700,7 +709,7 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
                      battery_pct, battery_temp_c, outdoor_temp_c, equipment_status, state_json),
                 )
             self._invalidate_device_caches(device_sn, clear_pre_today=False)
-            return  # need two samples to integrate Wh
+            return  # need two samples within gap_limit to integrate Wh
         # Back-compat: pre-feature ticks stored a 5-tuple. Defensively
         # unpack as 6 with a 0 default.
         if len(prev) == 5:
@@ -709,8 +718,6 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
         else:
             prev_ts, prev_in, prev_out, prev_solar, prev_ac, prev_div = prev
         dt = ts - prev_ts
-        if dt <= 0 or dt > MAX_GAP_S:
-            return
         # Trapezoidal: avg power times dt, in seconds
         in_wh = ((prev_in + input_w) / 2.0) * (dt / 3600.0)
         out_wh = ((prev_out + output_w) / 2.0) * (dt / 3600.0)
@@ -1205,6 +1212,11 @@ class EnergyDB(ForecastTablesMixin, AutomationTablesMixin):
             outdoor_temp_c=outdoor_temp_c,
             equipment_status=equipment_status,
             state_json=_json.dumps(state_dict, ensure_ascii=False),
+            max_gap_s=(
+                THINQ_REFRIGERATION_MAX_GAP_S
+                if category == "refrigeration"
+                else MAX_GAP_S
+            ),
         )
 
     def record_tesla_device(
