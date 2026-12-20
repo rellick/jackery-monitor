@@ -11749,14 +11749,14 @@ let _lastThinqPollTs = 0;
 let lastThinqCredsStatus = null;
 
 function initThinqTab() {
-  document.querySelectorAll('.thinq-loc-pill').forEach(pill => {
+  document.querySelectorAll('#thinq-loc-pills .thinq-loc-pill').forEach(pill => {
     pill.addEventListener('click', () => {
       _thinqSelectedLocation = pill.dataset.loc || 'all';
       try { localStorage.setItem('thinq_selected_location', _thinqSelectedLocation); } catch {}
       if (typeof setGlobalLocation === 'function') {
         setGlobalLocation(_thinqSelectedLocation);
       } else {
-        document.querySelectorAll('.thinq-loc-pill').forEach(p => {
+        document.querySelectorAll('#thinq-loc-pills .thinq-loc-pill').forEach(p => {
           p.classList.toggle('on', p.dataset.loc === _thinqSelectedLocation);
         });
         renderThinqTab();
@@ -11820,7 +11820,7 @@ async function renderThinqTab(force = false) {
 
   const devices = (lastStatus && lastStatus.thinq_devices) || lastThinqDevices || [];
 
-  document.querySelectorAll('.thinq-loc-pill').forEach(p => {
+  document.querySelectorAll('#thinq-loc-pills .thinq-loc-pill').forEach(p => {
     p.classList.toggle('on', p.dataset.loc === _thinqSelectedLocation);
   });
 
@@ -14832,7 +14832,7 @@ function initKasaTab() {
       document.querySelectorAll('#kasa-type-pills .kasa-type-pill').forEach(b => b.classList.remove('on'));
       btn.classList.add('on');
       _kasaTypeFilter = btn.dataset.type || 'all';
-      renderKasaTab();
+      renderKasaTab(false, true);
     });
   });
 
@@ -14936,9 +14936,13 @@ function _isKasaPlug(dev) {
 
 let _kasaLastRenderedSignature = '';
 
-async function renderKasaTab(forceRefresh = false) {
+async function renderKasaTab(forceRefresh = false, bypassBusy = false) {
   const container = $('kasa-devices-container');
   if (!container) return;
+
+  document.querySelectorAll('#kasa-type-pills .kasa-type-pill').forEach(b => {
+    b.classList.toggle('on', (b.dataset.type || 'all') === _kasaTypeFilter);
+  });
 
   // Do not interrupt an active inline WeMo rename on background refreshes
   if (!forceRefresh && _wemoEditingHost && container.querySelector('.wemo-rename-input')) {
@@ -15120,6 +15124,7 @@ async function renderKasaTab(forceRefresh = false) {
   }
 
   if (allCombined.length === 0) {
+    _kasaLastRenderedSignature = '';
     if (emptyEl) emptyEl.hidden = false;
     container.innerHTML = '';
     return;
@@ -15165,7 +15170,7 @@ async function renderKasaTab(forceRefresh = false) {
       ds: d.door_state, io: d.is_open, om: d.open_minutes_today, cc: d.can_close, loc: d.location_id,
     })),
   });
-  if (!forceRefresh && (_isContainerPointerBusy(container) || container.contains(document.activeElement) || kasaSig === _kasaLastRenderedSignature)) {
+  if (!forceRefresh && (kasaSig === _kasaLastRenderedSignature || (!bypassBusy && (_isContainerPointerBusy(container) || container.contains(document.activeElement))))) {
     return;
   }
   _kasaLastRenderedSignature = kasaSig;
@@ -22126,109 +22131,6 @@ function initHeroSortable() {
   });
 }
 
-(async function boot() {
-  applyHeroOrder();
-
-  if (isKeepAwakeOn()) {
-    requestWakeLock();
-  }
-
-  _initGlobalLocationState();
-  connectWs();
-  initHeroSortable();
-
-  initCostTab();
-  initSinopeTab();
-  initSinopeSettings();
-  initDaikinTab();
-  initDaikinSettings();
-  initHiloTab();
-  initHiloSettings();
-  initThinqTab();
-  initThinqSettings();
-  initMideaTab();
-  initMideaSettings();
-  initNotificationsSettings();
-  initTeslaTab();
-  initTeslaSettings();
-  initKasaTab();
-  initWemoTab();
-  if (typeof initAirthingsTab === 'function') initAirthingsTab();
-  if (typeof initAirthingsSettings === 'function') initAirthingsSettings();
-
-  switchTab(_initialTab(), { fromHash: true });
-
-  checkAuth().then((ok) => {
-    if (!ok) return;
-    setTimeout(() => {
-      if (!document.hidden && (activeTab === 'live' || activeTab === 'home' || activeTab === 'forecast')) {
-        fetchEodForecast();
-      }
-      if (!document.hidden && (activeTab === 'live' || activeTab === 'device')) {
-        fetchBatteryPacks();
-      }
-    }, 800);
-  }).catch(() => {});
-
-  if (!lastAirthingsDevices.length) {
-    setTimeout(() => {
-      if (lastAirthingsDevices.length) return;
-      fetch('/api/airthings/devices')
-        .then(r => r.ok ? r.json() : null)
-        .then(j => {
-          if (j && Array.isArray(j.devices)) {
-            lastAirthingsDevices = j.devices;
-            saveStoredCache('airthings_devices', j.devices);
-            if (activeTab === 'home' && typeof renderHomeOverviewTab === 'function') renderHomeOverviewTab(false);
-            else if (activeTab === 'airthings' && typeof renderAirthingsTab === 'function') renderAirthingsTab(false);
-          }
-        })
-        .catch(() => {});
-    }, 1200);
-  }
-
-  setInterval(() => { if (!document.hidden) fetchEodForecast(); }, 30 * 60_000);
-  setInterval(() => { if (!document.hidden && (activeTab === 'live' || activeTab === 'device')) fetchBatteryPacks(); }, 30_000);
-
-  let _statusPollInFlight = false;
-  async function pollStatus(force = false) {
-    if (!force) {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      if (_wsLiveConnected && (Date.now() - _lastWsMessageMs) < 12_000) return;
-      if (_statusPollInFlight) return;
-    }
-    const reqEpoch = _wakeEpoch;
-    _statusPollInFlight = true;
-    try {
-      const r = await fetch('/api/status', { cache: 'no-store' });
-      if (!r.ok) return;
-      const j = await r.json();
-      if (reqEpoch !== _wakeEpoch) return;
-      if (typeof document !== 'undefined' && document.hidden && !force) return;
-      const srvTs = Number(j?.server_ts || 0);
-      if (srvTs > 0) {
-        _serverClockOffsetS = srvTs - (Date.now() / 1000);
-      }
-      _scheduleCoalescedStatus(j, force);
-    } catch {} finally {
-      _statusPollInFlight = false;
-    }
-  }
-  _triggerImmediateStatusPoll = pollStatus;
-  beginInstantSnapWindow(1500);
-  setTimeout(() => { if (!lastStatus) pollStatus(true); }, 1800);
-  setInterval(() => pollStatus(false), 2000);
-
-  setInterval(() => { if (!document.hidden && activeTab === 'energy') fetchEnergyHistory(); }, 30000);
-  setInterval(() => { if (!document.hidden && activeTab === 'cost') loadCostTab(); }, 30_000);
-  setInterval(() => { if (!document.hidden && activeTab === 'forecast') fetchForecast(); }, 5 * 60_000);
-
-  refreshAutomationDot();
-  setInterval(() => { if (!document.hidden) refreshAutomationDot(); }, 3 * 60_000);
-
-  setInterval(() => { if (!document.hidden) checkAuth(); }, 30000);
-})();
-
 // ===========================================================================
 // Backup & restore — Settings tab.
 // ===========================================================================
@@ -23002,7 +22904,7 @@ function _syncLocationVarsAndPills(norm) {
   document.querySelectorAll('.global-loc-pill').forEach(btn => {
     btn.classList.toggle('on', (btn.dataset.globalLoc || 'all') === norm);
   });
-  document.querySelectorAll('.sinope-loc-pill, .protection-loc-pill, .daikin-loc-pill, .airthings-loc-pill, .hilo-loc-pill, .thinq-loc-pill, .midea-loc-pill, .tesla-loc-pill, #kasa-loc-pills .kasa-loc-pill, #wemo-loc-pills .wemo-loc-pill').forEach(p => {
+  document.querySelectorAll('.sinope-loc-pill, .protection-loc-pill, .daikin-loc-pill, .airthings-loc-pill, .hilo-loc-pill, #thinq-loc-pills .thinq-loc-pill, .midea-loc-pill, .tesla-loc-pill, #kasa-loc-pills .kasa-loc-pill, #wemo-loc-pills .wemo-loc-pill').forEach(p => {
     p.classList.toggle('on', (p.dataset.loc || 'all') === norm);
   });
 }
@@ -23040,7 +22942,7 @@ function setGlobalLocation(loc) {
   else if (activeTab === 'thinq') renderThinqTab(false);
   else if (activeTab === 'midea') renderMideaTab(false);
   else if (activeTab === 'tesla') renderTeslaTab(false);
-  else if (activeTab === 'kasa') renderKasaTab(false);
+  else if (activeTab === 'kasa') renderKasaTab(false, true);
   else if (activeTab === 'wemo') renderWemoTab(false);
   else if (activeTab === 'automation') renderUnifiedSchedulesTab();
   else if (JACKERY_SPECIFIC_TABS.has(activeTab)) {
@@ -26820,4 +26722,107 @@ function _populateAirthingsCredsForm(locId) {
       showMsg(`Erreur : ${err.message || err}`, true);
     }
   });
+})();
+
+(async function boot() {
+  applyHeroOrder();
+
+  if (isKeepAwakeOn()) {
+    requestWakeLock();
+  }
+
+  _initGlobalLocationState();
+  connectWs();
+  initHeroSortable();
+
+  initCostTab();
+  initSinopeTab();
+  initSinopeSettings();
+  initDaikinTab();
+  initDaikinSettings();
+  initHiloTab();
+  initHiloSettings();
+  initThinqTab();
+  initThinqSettings();
+  initMideaTab();
+  initMideaSettings();
+  initNotificationsSettings();
+  initTeslaTab();
+  initTeslaSettings();
+  initKasaTab();
+  initWemoTab();
+  if (typeof initAirthingsTab === 'function') initAirthingsTab();
+  if (typeof initAirthingsSettings === 'function') initAirthingsSettings();
+
+  switchTab(_initialTab(), { fromHash: true });
+
+  checkAuth().then((ok) => {
+    if (!ok) return;
+    setTimeout(() => {
+      if (!document.hidden && (activeTab === 'live' || activeTab === 'home' || activeTab === 'forecast')) {
+        fetchEodForecast();
+      }
+      if (!document.hidden && (activeTab === 'live' || activeTab === 'device')) {
+        fetchBatteryPacks();
+      }
+    }, 800);
+  }).catch(() => {});
+
+  if (!lastAirthingsDevices.length) {
+    setTimeout(() => {
+      if (lastAirthingsDevices.length) return;
+      fetch('/api/airthings/devices')
+        .then(r => r.ok ? r.json() : null)
+        .then(j => {
+          if (j && Array.isArray(j.devices)) {
+            lastAirthingsDevices = j.devices;
+            saveStoredCache('airthings_devices', j.devices);
+            if (activeTab === 'home' && typeof renderHomeOverviewTab === 'function') renderHomeOverviewTab(false);
+            else if (activeTab === 'airthings' && typeof renderAirthingsTab === 'function') renderAirthingsTab(false);
+          }
+        })
+        .catch(() => {});
+    }, 1200);
+  }
+
+  setInterval(() => { if (!document.hidden) fetchEodForecast(); }, 30 * 60_000);
+  setInterval(() => { if (!document.hidden && (activeTab === 'live' || activeTab === 'device')) fetchBatteryPacks(); }, 30_000);
+
+  let _statusPollInFlight = false;
+  async function pollStatus(force = false) {
+    if (!force) {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (_wsLiveConnected && (Date.now() - _lastWsMessageMs) < 12_000) return;
+      if (_statusPollInFlight) return;
+    }
+    const reqEpoch = _wakeEpoch;
+    _statusPollInFlight = true;
+    try {
+      const r = await fetch('/api/status', { cache: 'no-store' });
+      if (!r.ok) return;
+      const j = await r.json();
+      if (reqEpoch !== _wakeEpoch) return;
+      if (typeof document !== 'undefined' && document.hidden && !force) return;
+      const srvTs = Number(j?.server_ts || 0);
+      if (srvTs > 0) {
+        _serverClockOffsetS = srvTs - (Date.now() / 1000);
+      }
+      _scheduleCoalescedStatus(j, force);
+    } catch {} finally {
+      _statusPollInFlight = false;
+    }
+  }
+  _triggerImmediateStatusPoll = pollStatus;
+  beginInstantSnapWindow(1500);
+  setTimeout(() => { if (!lastStatus) pollStatus(true); }, 1800);
+  setInterval(() => pollStatus(false), 2000);
+
+  setInterval(() => { if (!document.hidden && activeTab === 'energy') fetchEnergyHistory(); }, 30000);
+  setInterval(() => { if (!document.hidden && activeTab === 'cost') loadCostTab(); }, 30_000);
+  setInterval(() => { if (!document.hidden && activeTab === 'forecast') fetchForecast(); }, 5 * 60_000);
+
+  refreshAutomationDot();
+  setInterval(() => { if (!document.hidden) refreshAutomationDot(); }, 3 * 60_000);
+
+  setInterval(() => { if (!document.hidden) checkAuth(); }, 30000);
 })();
