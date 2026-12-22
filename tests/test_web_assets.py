@@ -151,3 +151,13 @@ def test_jackery_fleet_selector_and_identity():
     assert ".jackery-fleet-strip" in style_css
     assert ".jackery-fleet-card" in style_css
     assert ".battery-card-header" in style_css
+
+
+def test_wemo_friendly_name_limit_assets():
+    """Verify WeMo friendly name inputs enforce the 30-character safety limit."""
+    index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="wemo-alias" type="text" maxlength="30"' in index_html
+    assert "WEMO_MAX_NAME_CHARS = 30" in app_js
+    assert "function _validateWemoAliasClient(" in app_js

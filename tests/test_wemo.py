@@ -331,12 +331,16 @@ async def test_wemo_rename_soap_and_xml_escaping(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_wemo_rename_validation_and_device_rejection(monkeypatch):
+    assert wemo_client._validate_friendly_name("x" * 30) == "x" * 30
+    assert wemo_client._validate_friendly_name("é" * 30) == "é" * 30
     with pytest.raises(wemo_client.WemoConfigError):
         await wemo_client.rename("192.168.86.39", "   ")
     with pytest.raises(wemo_client.WemoConfigError):
         await wemo_client.rename("192.168.86.39", "Bad\nName")
     with pytest.raises(wemo_client.WemoConfigError):
-        await wemo_client.rename("192.168.86.39", "x" * 65)
+        await wemo_client.rename("192.168.86.39", "x" * 31)
+    with pytest.raises(wemo_client.WemoConfigError):
+        await wemo_client.rename("192.168.86.39", "🎄" * 16)
 
     attempts = 0
 
@@ -485,15 +489,42 @@ def test_wemo_rename_routes_and_sync(api_client, tmp_path, monkeypatch):
         assert off_body["device"]["alias"] == "Prise Hors Ligne"
         assert eng.list_rules()[0]["wemo_alias"] == "Prise Hors Ligne"
 
-    # 3) Empty name rejected -> 400
+    # 3) Empty or over-limit name rejected -> 400 without calling hardware
     r_bad = api_client.post(
         "/api/wemo/device/192.168.86.39/rename",
         json={"name": "   "},
     )
     assert r_bad.status_code == 400
 
-    # 4) Settings upsert with changed alias invokes wemo_client.rename
+    with patch.object(wemo_client, "rename", new=AsyncMock()) as mock_too_long:
+        r_long = api_client.post(
+            "/api/wemo/device/192.168.86.39/rename",
+            json={"name": "x" * 31},
+        )
+        assert r_long.status_code == 400
+        mock_too_long.assert_not_awaited()
+
     status_dev = {**sample_dev, "alias": "Fontaine Eau"}
+    with patch.object(wemo_client, "status", new=AsyncMock(return_value=status_dev)), \
+         patch.object(wemo_client, "rename", new=AsyncMock()) as mock_saved_too_long:
+        r_saved_long = api_client.post(
+            "/api/wemo/saved",
+            json={"host": "192.168.86.39", "alias": "x" * 31, "location_id": "maison"},
+        )
+        assert r_saved_long.status_code == 400
+        r_saved_long_nosync = api_client.post(
+            "/api/wemo/saved",
+            json={
+                "host": "192.168.86.39",
+                "alias": "x" * 31,
+                "location_id": "maison",
+                "sync_device": False,
+            },
+        )
+        assert r_saved_long_nosync.status_code == 400
+        mock_saved_too_long.assert_not_awaited()
+
+    # 4) Settings upsert with changed alias invokes wemo_client.rename
     final_dev = {**sample_dev, "alias": "Frigo Salon"}
     with patch.object(wemo_client, "status", new=AsyncMock(return_value=status_dev)), \
          patch.object(wemo_client, "rename", new=AsyncMock(return_value=final_dev)) as mock_saved_ren:

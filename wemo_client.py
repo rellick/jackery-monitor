@@ -426,6 +426,14 @@ async def set_state(host: str, on: bool, port: int | None = None) -> dict[str, A
     return await _with_retry(f"set_state({clean_host}, on={on})", _attempt)
 
 
+# Official WeMo app limit is 30 characters; F7C063 firmware also has an
+# unpatched 68-byte stack buffer overflow in ChangeFriendlyName (CVE-2023-27217).
+# Enforcing both <= 30 characters and <= 60 UTF-8 bytes keeps names safely
+# within both limits (including French accents and multi-byte symbols).
+MAX_FRIENDLY_NAME_CHARS = 30
+MAX_FRIENDLY_NAME_UTF8_BYTES = 60
+
+
 def _validate_friendly_name(name: str) -> str:
     """Validate and normalize a WeMo friendly name."""
     cleaned = (name or "").strip()
@@ -433,8 +441,14 @@ def _validate_friendly_name(name: str) -> str:
         raise WemoConfigError("friendly name is required")
     if any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
         raise WemoConfigError("friendly name cannot contain control characters")
-    if len(cleaned) > 64:
-        raise WemoConfigError("friendly name must be 64 characters or fewer")
+    if len(cleaned) > MAX_FRIENDLY_NAME_CHARS:
+        raise WemoConfigError(
+            f"friendly name must be {MAX_FRIENDLY_NAME_CHARS} characters or fewer"
+        )
+    if len(cleaned.encode("utf-8")) > MAX_FRIENDLY_NAME_UTF8_BYTES:
+        raise WemoConfigError(
+            f"friendly name must be {MAX_FRIENDLY_NAME_UTF8_BYTES} UTF-8 bytes or fewer"
+        )
     return cleaned
 
 

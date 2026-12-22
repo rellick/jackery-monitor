@@ -9820,19 +9820,20 @@ async def api_wemo_saved_upsert(body: dict):
     sync_warning: str | None = None
     target_host = info.get("host") or clean_host
     target_port = info.get("port") or parsed_port
-    if requested_alias and sync_device and requested_alias != (info.get("alias") or ""):
+    if requested_alias and requested_alias != (info.get("alias") or ""):
         try:
-            wemo_client._validate_friendly_name(requested_alias)
+            requested_alias = wemo_client._validate_friendly_name(requested_alias)
         except wemo_client.WemoConfigError as e:
             raise HTTPException(400, str(e)) from e
-        try:
-            info = await wemo_client.rename(target_host, requested_alias, port=target_port)
-            synced_to_device = True
-        except wemo_client.WemoConfigError as e:
-            raise HTTPException(400, str(e)) from e
-        except wemo_client.WemoError as e:
-            sync_warning = str(e)
-            log.warning("WeMo hardware rename failed for %s: %s", target_host, e)
+        if sync_device:
+            try:
+                info = await wemo_client.rename(target_host, requested_alias, port=target_port)
+                synced_to_device = True
+            except wemo_client.WemoConfigError as e:
+                raise HTTPException(400, str(e)) from e
+            except wemo_client.WemoError as e:
+                sync_warning = str(e)
+                log.warning("WeMo hardware rename failed for %s: %s", target_host, e)
 
     saved = state.wemo.upsert(
         host=info.get("host") or clean_host,

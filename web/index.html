@@ -2838,8 +2838,8 @@
               </label>
               <label class="auto-field">
                 <span class="auto-label">Alias / Nom (facultatif)</span>
-                <input id="wemo-alias" type="text" maxlength="64" placeholder="Rempli automatiquement depuis la prise" autocomplete="off" />
-                <span class="hint" style="font-size:11px;">Également appliqué sur la prise physique via UPnP si elle est en ligne.</span>
+                <input id="wemo-alias" type="text" maxlength="30" placeholder="Rempli automatiquement depuis la prise" autocomplete="off" />
+                <span class="hint" style="font-size:11px;">Max. 30 caractères (limite de sécurité WeMo) — également appliqué sur la prise physique via UPnP si elle est en ligne.</span>
               </label>
               <label class="auto-field">
                 <span class="auto-label">Emplacement</span>
@@ -4021,6 +4021,6 @@
   </footer>
 
   <script defer src="/static/sortable.min.js"></script>
-  <script defer src="/static/app.js?v=28"></script>
+  <script defer src="/static/app.js?v=29"></script>
 </body>
 </html>

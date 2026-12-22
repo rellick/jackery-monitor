@@ -3764,6 +3764,21 @@ function renderSavedWemo(devices) {
   });
 }
 
+const WEMO_MAX_NAME_CHARS = 30;
+const WEMO_MAX_NAME_UTF8_BYTES = 60;
+
+function _validateWemoAliasClient(name) {
+  const trimmed = String(name || '').trim();
+  if (!trimmed) return 'Veuillez entrer un nom valide.';
+  if (Array.from(trimmed).length > WEMO_MAX_NAME_CHARS) {
+    return `Le nom ne peut pas dépasser ${WEMO_MAX_NAME_CHARS} caractères (limite de sécurité WeMo).`;
+  }
+  if (typeof TextEncoder !== 'undefined' && new TextEncoder().encode(trimmed).length > WEMO_MAX_NAME_UTF8_BYTES) {
+    return `Le nom dépasse ${WEMO_MAX_NAME_UTF8_BYTES} octets UTF-8 (limite de sécurité WeMo).`;
+  }
+  return null;
+}
+
 function openWemoEditor(device) {
   const ed = $('wemo-editor');
   if (!ed) return;
@@ -3841,6 +3856,15 @@ document.getElementById('wemo-form')?.addEventListener('submit', async (e) => {
   };
   if (!body.host) return;
   const result = $('wemo-test-result');
+  if (body.alias) {
+    const aliasErr = _validateWemoAliasClient(body.alias);
+    if (aliasErr) {
+      result.hidden = false;
+      result.textContent = aliasErr;
+      $('wemo-alias')?.focus();
+      return;
+    }
+  }
   result.hidden = false;
   result.textContent = 'Enregistrement…';
   try {
@@ -16362,7 +16386,8 @@ function startWemoInlineRename(host) {
   const input = document.createElement('input');
   input.type = 'text';
   input.className = 'wemo-rename-input';
-  input.maxLength = 64;
+  input.maxLength = WEMO_MAX_NAME_CHARS;
+  input.title = 'Maximum 30 caractères (limite de sécurité WeMo)';
   input.required = true;
   input.setAttribute('aria-label', 'Nouveau nom de la prise WeMo');
   input.value = dev?.alias || host;
@@ -16422,11 +16447,12 @@ async function submitWemoInlineRename(event, host) {
   const statusEl = titleWrap?.querySelector('[data-wemo-rename-status]');
 
   const newName = (input?.value || '').trim();
-  if (!newName) {
+  const nameErr = _validateWemoAliasClient(newName);
+  if (nameErr) {
     if (statusEl) {
       statusEl.hidden = false;
       statusEl.className = 'wemo-rename-status err';
-      statusEl.textContent = 'Veuillez entrer un nom valide.';
+      statusEl.textContent = nameErr;
     }
     input?.focus();
     return;
