@@ -1955,10 +1955,11 @@ main {
   align-items: center;
   flex: 1 1 auto;
 }
-.auto-cond-batt-wrap, .auto-cond-time-wrap, .auto-cond-status-wrap {
+.auto-cond-batt-wrap, .auto-cond-time-wrap, .auto-cond-status-wrap, .auto-cond-occupancy-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .auto-cond-batt-wrap input {
   width: 80px;

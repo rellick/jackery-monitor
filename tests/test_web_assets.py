@@ -161,3 +161,26 @@ def test_wemo_friendly_name_limit_assets():
     assert 'id="wemo-alias" type="text" maxlength="30"' in index_html
     assert "WEMO_MAX_NAME_CHARS = 30" in app_js
     assert "function _validateWemoAliasClient(" in app_js
+
+
+def test_automation_occupancy_condition_and_scroll_preservation():
+    """Verify automation rules support occupancy condition and preserve scroll on toggle."""
+    app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+    style_css = (WEB_DIR / "style.css").read_text(encoding="utf-8")
+
+    # Presence / Occupancy condition UI markers
+    assert 'value="occupancy"' in app_js
+    assert "auto-cond-occupancy-wrap" in app_js
+    assert "auto-cond-val-occupancy" in app_js
+    assert "auto-cond-occ-loc" in app_js
+    assert "auto-cond-occ-source" in app_js
+    assert ".auto-cond-occupancy-wrap" in style_css
+
+    # Scroll preservation on rule toggle (in-place update, no loadAutomation wipe)
+    assert "auto-toggle-label" in app_js
+    assert "loadRules({ silent: true })" in app_js
+    render_idx = app_js.index("function renderAutomationRules(")
+    toggle_idx = app_js.index("list.querySelectorAll('[data-toggle]')", render_idx)
+    toggle_block = app_js[toggle_idx:toggle_idx + 1400]
+    assert "loadAutomation()" not in toggle_block, "Toggling a rule must update in-place without calling loadAutomation()"
+    assert "classList.toggle('disabled'" in toggle_block

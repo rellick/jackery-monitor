@@ -1287,6 +1287,165 @@ async def test_sinope_maison_outdoor_temp_hysteresis_excludes_chalet(isolated_da
     assert sinope_calls == [("maison", "away"), ("maison", "home"), ("maison", "away")]
 
 
+def test_occupancy_condition_validation():
+    """Validate occupancy (Présent / Absent) condition aliases, defaults, and errors."""
+    import automation
+
+    r = automation._validate({
+        "name": "Éteindre sapin si absent",
+        "conditions": [
+            {"type": "présence", "operator": "=", "value": "Absent", "location_id": "Maison", "occupancy_source": "thermopompe"},
+        ],
+        "action_type": "wemo",
+        "wemo_host": "192.168.86.100",
+        "action": "off",
+    })
+    c = r["conditions"][0]
+    assert c["type"] == "occupancy"
+    assert c["operator"] == "="
+    assert c["value"] == "away"
+    assert c["location_id"] == "maison"
+    assert c["occupancy_source"] == "daikin"
+
+    r_default = automation._validate({
+        "name": "Présent par défaut",
+        "conditions": [{"type": "occupancy", "operator": "!=", "value": "présent"}],
+        "action_type": "kasa",
+        "kasa_host": "192.168.86.50",
+        "action": "off",
+    })
+    c2 = r_default["conditions"][0]
+    assert c2["value"] == "home"
+    assert c2["location_id"] == "maison"
+    assert c2["occupancy_source"] == "auto"
+
+    with pytest.raises(automation.AutomationError):
+        automation._validate({
+            "name": "Bad value",
+            "conditions": [{"type": "occupancy", "operator": "=", "value": "vacation"}],
+            "action_type": "kasa",
+            "kasa_host": "192.168.86.50",
+            "action": "off",
+        })
+
+    with pytest.raises(automation.AutomationError):
+        automation._validate({
+            "name": "Bad operator",
+            "conditions": [{"type": "occupancy", "operator": ">=", "value": "home"}],
+            "action_type": "kasa",
+            "kasa_host": "192.168.86.50",
+            "action": "off",
+        })
+
+
+@pytest.mark.asyncio
+async def test_occupancy_condition_controls_devices_and_sources(isolated_data, monkeypatch):
+    """Verify Présent/Absent condition controls devices, respects auto/daikin/sinope sources,
+    combines with time_of_day, and preserves edge state when occupancy data is missing."""
+    import automation
+    import wemo_client
+
+    wemo_calls: list[tuple[str, bool]] = []
+
+    async def fake_wemo_set(host: str, on: bool):
+        wemo_calls.append((host, on))
+        return {"ok": True}
+
+    monkeypatch.setattr(wemo_client, "set_state", fake_wemo_set)
+
+    eng = automation.AutomationEngine()
+    # Rule 1: Turn ON tree at >= 15:30 ONLY when Présent at Maison (auto -> Daikin)
+    eng.upsert({
+        "id": "tree_on_present",
+        "name": "Allumer sapin si présent",
+        "conditions": [
+            {"type": "time_of_day", "operator": ">=", "value": "15:30"},
+            {"type": "occupancy", "operator": "=", "value": "home", "location_id": "maison", "occupancy_source": "auto"},
+        ],
+        "action_type": "wemo",
+        "wemo_host": "192.168.86.101",
+        "wemo_alias": "Sapin",
+        "action": "on",
+    })
+    # Rule 2: Turn OFF tree immediately when Absent at Maison (auto -> Daikin)
+    eng.upsert({
+        "id": "tree_off_absent",
+        "name": "Éteindre sapin si absent",
+        "conditions": [
+            {"type": "occupancy", "operator": "=", "value": "away", "location_id": "maison", "occupancy_source": "auto"},
+        ],
+        "action_type": "wemo",
+        "wemo_host": "192.168.86.101",
+        "wemo_alias": "Sapin",
+        "action": "off",
+    })
+    # Rule 3: Chalet plug controlled by Chalet occupancy (auto -> Sinopé since no Daikin)
+    eng.upsert({
+        "id": "chalet_lamp_off",
+        "name": "Éteindre lampe chalet si absent",
+        "conditions": [
+            {"type": "occupancy", "operator": "=", "value": "away", "location_id": "chalet", "occupancy_source": "auto"},
+        ],
+        "action_type": "wemo",
+        "wemo_host": "192.168.86.202",
+        "wemo_alias": "Lampe Chalet",
+        "action": "off",
+    })
+
+    # Timestamp at 16:00 UTC (tz_offset=0)
+    ts_1600 = 16 * 3600
+
+    # 1. User is HOME at Maison (Daikin=home), even though Sinopé is away (mild weather >=10°C)
+    occ_home = {
+        "maison": {"daikin": "home", "sinope": "away", "has_daikin": True, "auto": "home"},
+        "chalet": {"daikin": "home", "sinope": "home", "has_daikin": False, "auto": "home"},
+    }
+    await eng.evaluate({}, now_ts=ts_1600, tz_offset=0, occupancy_by_loc=occ_home)
+    assert wemo_calls == [("192.168.86.101", True)]
+
+    # 2. Missing occupancy map (cold boot / empty) -> must NOT reset edge state or re-fire
+    await eng.evaluate({}, now_ts=ts_1600, tz_offset=0, occupancy_by_loc={})
+    await eng.evaluate({}, now_ts=ts_1600, tz_offset=0, occupancy_by_loc=occ_home)
+    assert wemo_calls == [("192.168.86.101", True)]
+
+    # 3. User leaves Maison (Daikin geofencing -> away) -> tree turns OFF immediately
+    occ_away = {
+        "maison": {"daikin": "away", "sinope": "away", "has_daikin": True, "auto": "away"},
+        "chalet": {"daikin": "home", "sinope": "away", "has_daikin": False, "auto": "away"},
+    }
+    await eng.evaluate({}, now_ts=ts_1600, tz_offset=0, occupancy_by_loc=occ_away)
+    assert wemo_calls == [
+        ("192.168.86.101", True),
+        ("192.168.86.101", False),
+        ("192.168.86.202", False),
+    ]
+
+    # 4. User returns home at 16:30 -> tree turns back ON
+    await eng.evaluate({}, now_ts=ts_1600 + 1800, tz_offset=0, occupancy_by_loc=occ_home)
+    assert wemo_calls[-1] == ("192.168.86.101", True)
+
+    # 5. Live Daikin geofencing_away=True overrides static daikin='home' for 'daikin' source
+    eng.upsert({
+        "id": "daikin_geofence_rule",
+        "name": "Géorepérage Daikin absent",
+        "conditions": [
+            {"type": "occupancy", "operator": "=", "value": "away", "location_id": "maison", "occupancy_source": "daikin"},
+        ],
+        "action_type": "wemo",
+        "wemo_host": "192.168.86.105",
+        "action": "off",
+    })
+    await eng.evaluate(
+        {},
+        now_ts=ts_1600 + 1900,
+        tz_offset=0,
+        occupancy_by_loc=occ_home,
+        daikin_devices=[{"id": "d1", "location_id": "maison", "geofencing_away": True}],
+    )
+    assert ("192.168.86.105", False) in wemo_calls
+
+
+
 
 
 

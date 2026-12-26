@@ -2474,17 +2474,24 @@ document.getElementById('kasa-form')?.addEventListener('submit', async (e) => {
 let _ruleFilterMode = 'all';
 let _allRules = [];
 
-async function loadRules() {
+async function loadRules({ silent = false } = {}) {
   const list = $('auto-rules');
   if (!list) return;
-  list.innerHTML = '<div class="auto-empty">Chargement des règles…</div>';
+  const hasExistingRows = list.querySelector('.auto-rule') != null;
+  if (!silent && !hasExistingRows) {
+    list.innerHTML = '<div class="auto-empty">Chargement des règles…</div>';
+  }
   try {
     const r = await fetch('/api/automation/rules');
     const j = await r.json();
     _allRules = j.rules || [];
     renderRulesWithFilter();
   } catch (e) {
-    list.innerHTML = `<div class="auto-empty">Erreur de chargement : ${escapeHtml(e.message || e)}</div>`;
+    if (!hasExistingRows) {
+      list.innerHTML = `<div class="auto-empty">Erreur de chargement : ${escapeHtml(e.message || e)}</div>`;
+    } else {
+      showToast(`Erreur de chargement des règles : ${e.message || e}`, 'error');
+    }
   }
 }
 
@@ -2530,6 +2537,9 @@ $('auto-rules-filter-toggle')?.addEventListener('click', () => {
 
 function renderAutomationRules(rules) {
   const list = $('auto-rules');
+  if (!list) return;
+  const prevScrollX = window.scrollX;
+  const prevScrollY = window.scrollY;
   if (!rules.length) {
     list.innerHTML = '<div class="auto-empty">Aucune règle configurée. Cliquez sur « + Nouvelle règle » pour en créer une.</div>';
     return;
@@ -2606,6 +2616,16 @@ function renderAutomationRules(rules) {
         const cLoc = String(c.location_id || r.sinope_location_id || 'maison').toLowerCase();
         const locTitle = cLoc === 'chalet' ? 'Chalet' : (cLoc === 'maison' ? 'Maison' : cLoc);
         return `🌤️ temp. extérieure (${safe(locTitle)}) <span class="op">${op}</span> <span class="val">${safe(c.value)} °C</span>`;
+      }
+      if (c.type === 'occupancy' || c.type === 'presence' || c.type === 'occupancy_mode') {
+        const cLoc = String(c.location_id || r.sinope_location_id || 'maison').toLowerCase();
+        const locObj = ((lastStatus && lastStatus.locations) || []).find((l) => String(l.id || '').toLowerCase() === cLoc);
+        const locTitle = locObj?.name || (cLoc === 'chalet' ? 'Chalet' : (cLoc === 'maison' ? 'Maison' : cLoc));
+        const src = String(c.occupancy_source || 'auto').toLowerCase();
+        const srcSuffix = src === 'daikin' ? ' · Thermopompe' : (src === 'sinope' ? ' · Plinthes' : '');
+        const isAway = ['away', 'absent', 'false', '0'].includes(String(c.value || '').toLowerCase());
+        const valLabel = isAway ? '🚗 Absent' : '🏠 Présent';
+        return `👤 statut (${safe(locTitle)}${safe(srcSuffix)}) <span class="op">${op}</span> <span class="val">${valLabel}</span>`;
       }
       if (c.type === 'peak_event') {
         const peakLabels = {
@@ -2692,7 +2712,7 @@ function renderAutomationRules(rules) {
       <div class="auto-rule-actions">
         <label class="auto-toggle">
           <input type="checkbox" data-toggle="${r.id}" ${r.enabled ? 'checked' : ''} />
-          ${r.enabled ? 'active' : 'en pause'}
+          <span class="auto-toggle-label">${r.enabled ? 'active' : 'en pause'}</span>
         </label>
         <button class="btn btn-ghost" data-history="${r.id}" type="button">Historique</button>
         <button class="btn btn-ghost" data-edit="${r.id}" type="button">Modifier</button>
@@ -2714,22 +2734,54 @@ function renderAutomationRules(rules) {
       if (!r) return;
       if (!confirm(`Supprimer la règle « ${r.name} » ?`)) return;
       await fetch('/api/automation/rules/' + encodeURIComponent(r.id), { method: 'DELETE' });
-      loadAutomation();
+      loadRules({ silent: true });
     });
   });
   list.querySelectorAll('[data-toggle]').forEach((b) => {
     b.addEventListener('change', async () => {
-      const r = rules.find((rr) => rr.id === b.dataset.toggle);
+      const ruleId = b.dataset.toggle;
+      const r = _allRules.find((rr) => rr.id === ruleId) || rules.find((rr) => rr.id === ruleId);
       if (!r) return;
-      r.enabled = b.checked;
-      await fetch('/api/automation/rules', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(r),
-      });
-      loadAutomation();
+      const prevEnabled = Boolean(r.enabled);
+      const nextEnabled = Boolean(b.checked);
+      const row = b.closest('.auto-rule');
+      const lbl = b.parentElement?.querySelector('.auto-toggle-label');
+      const applyUi = (en) => {
+        r.enabled = en;
+        b.checked = en;
+        if (row) row.classList.toggle('disabled', !en);
+        if (lbl) lbl.textContent = en ? 'active' : 'en pause';
+        if (lastStatus && Array.isArray(lastStatus.automation_rules)) {
+          const sr = lastStatus.automation_rules.find((rr) => rr.id === ruleId);
+          if (sr) sr.enabled = en;
+        }
+      };
+      applyUi(nextEnabled);
+      b.disabled = true;
+      try {
+        const res = await fetch('/api/automation/rules', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(r),
+        });
+        const j = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(j.detail || j.error || `HTTP ${res.status}`);
+        if (j.rule && typeof j.rule === 'object') {
+          Object.assign(r, j.rule);
+          applyUi(Boolean(r.enabled));
+        }
+      } catch (err) {
+        applyUi(prevEnabled);
+        showToast(`Impossible de modifier la règle : ${err.message || err}`, 'error');
+      } finally {
+        b.disabled = false;
+      }
     });
   });
+
+  if (window.scrollY !== prevScrollY || window.scrollX !== prevScrollX) {
+    window.scrollTo(prevScrollX, prevScrollY);
+  }
 }
 
 let _editorConditions = [];
@@ -2752,25 +2804,40 @@ function _renderEditorConditions() {
   }
   const canDelete = _editorConditions.length > 1;
 
+  const locs = (lastStatus && Array.isArray(lastStatus.locations) && lastStatus.locations.length)
+    ? lastStatus.locations
+    : [{ id: 'maison', name: 'Maison' }, { id: 'chalet', name: 'Chalet' }];
+
   container.innerHTML = _editorConditions.map((cond, idx) => {
     const isTime = cond.type === 'time_of_day';
     const isDay = cond.type === 'day_of_week' || cond.type === 'weekday';
     const isDom = cond.type === 'day_of_month' || cond.type === 'dom';
     const isStatus = cond.type === 'device_status' || cond.type === 'device_online';
     const isPeak = cond.type === 'peak_event';
+    const isOccupancy = cond.type === 'occupancy' || cond.type === 'presence' || cond.type === 'occupancy_mode';
     const isOutdoorTemp = cond.type === 'outdoor_temp' || cond.type === 'temp_outdoor';
     const isAirthings = Boolean(_AIRTHINGS_COND_META[cond.type]);
-    const isBatt = !isTime && !isDay && !isDom && !isStatus && !isPeak && !isAirthings;
+    const isBatt = !isTime && !isDay && !isDom && !isStatus && !isPeak && !isOccupancy && !isAirthings;
     const atMeta = _AIRTHINGS_COND_META[cond.type] || { unit: '%', min: 0, max: 100, step: 1, defaultVal: 20, placeholder: '20' };
     const numVal = (isBatt || isAirthings) ? (cond.value ?? (isAirthings ? atMeta.defaultVal : 20)) : 20;
     const numUnit = isAirthings ? atMeta.unit : '%';
     const condLoc = String(cond.location_id || 'maison').toLowerCase();
+    const occVal = ['away', 'absent', 'false', '0'].includes(String(cond.value || '').toLowerCase()) ? 'away' : 'home';
+    const occSrc = ['daikin', 'sinope'].includes(String(cond.occupancy_source || '').toLowerCase())
+      ? String(cond.occupancy_source).toLowerCase()
+      : 'auto';
+    const locOptionsHtml = locs.map((l) => {
+      const lid = String(l.id || 'maison').toLowerCase();
+      const icon = lid === 'chalet' ? '🌲' : '🏠';
+      return `<option value="${escapeHtml(lid)}" ${condLoc === lid ? 'selected' : ''}>${icon} ${escapeHtml(l.name || lid)}</option>`;
+    }).join('');
     const divider = idx > 0
       ? `<div class="auto-cond-divider"><span class="auto-cond-and">ET</span></div>`
       : '';
     return `${divider}
       <div class="auto-cond-row" data-cond-index="${idx}">
         <select class="auto-cond-type">
+          <option value="occupancy" ${isOccupancy ? 'selected' : ''}>👤 Statut Présent / Absent</option>
           <option value="outdoor_temp" ${isOutdoorTemp ? 'selected' : ''}>🌤️ Température extérieure (°C)</option>
           <option value="peak_event" ${isPeak ? 'selected' : ''}>⚡ Événement de pointe (Hilo / Flex D)</option>
           <option value="battery_percent" ${isBatt ? 'selected' : ''}>🔋 Niveau de batterie (%)</option>
@@ -2788,18 +2855,31 @@ function _renderEditorConditions() {
         <select class="auto-cond-op">
           <option value="=" ${cond.operator === '=' || cond.operator === '==' ? 'selected' : ''}>= est égal à</option>
           <option value="!=" ${cond.operator === '!=' ? 'selected' : ''}>≠ est différent de</option>
-          <option value="<" ${cond.operator === '<' ? 'selected' : ''} ${(isDay || isStatus || isPeak) ? 'style="display:none"' : ''}>&lt; inférieur à</option>
-          <option value="<=" ${cond.operator === '<=' ? 'selected' : ''} ${(isDay || isStatus || isPeak) ? 'style="display:none"' : ''}>&le; inférieur ou égal</option>
-          <option value=">=" ${cond.operator === '>=' ? 'selected' : ''} ${(isDay || isStatus || isPeak) ? 'style="display:none"' : ''}>&ge; supérieur ou égal</option>
-          <option value=">" ${cond.operator === '>' ? 'selected' : ''} ${(isDay || isStatus || isPeak) ? 'style="display:none"' : ''}>&gt; supérieur à</option>
+          <option value="<" ${cond.operator === '<' ? 'selected' : ''} ${(isDay || isStatus || isPeak || isOccupancy) ? 'style="display:none"' : ''}>&lt; inférieur à</option>
+          <option value="<=" ${cond.operator === '<=' ? 'selected' : ''} ${(isDay || isStatus || isPeak || isOccupancy) ? 'style="display:none"' : ''}>&le; inférieur ou égal</option>
+          <option value=">=" ${cond.operator === '>=' ? 'selected' : ''} ${(isDay || isStatus || isPeak || isOccupancy) ? 'style="display:none"' : ''}>&ge; supérieur ou égal</option>
+          <option value=">" ${cond.operator === '>' ? 'selected' : ''} ${(isDay || isStatus || isPeak || isOccupancy) ? 'style="display:none"' : ''}>&gt; supérieur à</option>
         </select>
         <div class="auto-cond-val-wrap">
           <div class="auto-cond-batt-wrap" ${!(isBatt || isAirthings) ? 'hidden' : ''} style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
             <input type="number" class="auto-cond-val-batt" min="${isAirthings ? atMeta.min : 0}" max="${isAirthings ? atMeta.max : 100}" step="${isAirthings ? atMeta.step : 1}" value="${numVal}" placeholder="${isAirthings ? atMeta.placeholder : '20'}" />
             <span class="auto-pct">${numUnit}</span>
             <select class="auto-cond-loc" ${!isOutdoorTemp ? 'hidden' : ''} title="Emplacement de la sonde extérieure">
-              <option value="maison" ${condLoc !== 'chalet' ? 'selected' : ''}>🏠 Maison</option>
-              <option value="chalet" ${condLoc === 'chalet' ? 'selected' : ''}>🌲 Chalet</option>
+              ${locOptionsHtml}
+            </select>
+          </div>
+          <div class="auto-cond-occupancy-wrap" ${!isOccupancy ? 'hidden' : ''}>
+            <select class="auto-cond-val-occupancy" title="Statut Présent ou Absent">
+              <option value="home" ${occVal !== 'away' ? 'selected' : ''}>🏠 Présent</option>
+              <option value="away" ${occVal === 'away' ? 'selected' : ''}>🚗 Absent</option>
+            </select>
+            <select class="auto-cond-occ-loc" title="Résidence surveillée">
+              ${locOptionsHtml}
+            </select>
+            <select class="auto-cond-occ-source" title="Source du statut Présent / Absent (Auto utilise la thermopompe si présente, sinon les plinthes)">
+              <option value="auto" ${occSrc === 'auto' ? 'selected' : ''}>Auto (Thermopompe / Plinthes)</option>
+              <option value="daikin" ${occSrc === 'daikin' ? 'selected' : ''}>❄️ Thermopompe (Daikin)</option>
+              <option value="sinope" ${occSrc === 'sinope' ? 'selected' : ''}>🔥 Plinthes (Sinopé)</option>
             </select>
           </div>
           <div class="auto-cond-peak-wrap" ${!isPeak ? 'hidden' : ''}>
@@ -2851,6 +2931,7 @@ function _renderEditorConditions() {
     const typeSelect = row.querySelector('.auto-cond-type');
     const opSelect = row.querySelector('.auto-cond-op');
     const battWrap = row.querySelector('.auto-cond-batt-wrap');
+    const occWrap = row.querySelector('.auto-cond-occupancy-wrap');
     const peakWrap = row.querySelector('.auto-cond-peak-wrap');
     const statusWrap = row.querySelector('.auto-cond-status-wrap');
     const timeWrap = row.querySelector('.auto-cond-time-wrap');
@@ -2859,6 +2940,9 @@ function _renderEditorConditions() {
     const battInput = row.querySelector('.auto-cond-val-batt');
     const pctSpan = row.querySelector('.auto-pct');
     const locSelect = row.querySelector('.auto-cond-loc');
+    const occValSelect = row.querySelector('.auto-cond-val-occupancy');
+    const occLocSelect = row.querySelector('.auto-cond-occ-loc');
+    const occSourceSelect = row.querySelector('.auto-cond-occ-source');
     const peakSelect = row.querySelector('.auto-cond-val-peak');
     const statusSelect = row.querySelector('.auto-cond-val-status');
     const timeInput = row.querySelector('.auto-cond-val-time');
@@ -2871,12 +2955,14 @@ function _renderEditorConditions() {
       const isDom = typeSelect.value === 'day_of_month';
       const isStatus = typeSelect.value === 'device_status';
       const isPeak = typeSelect.value === 'peak_event';
+      const isOccupancy = typeSelect.value === 'occupancy';
       const atMeta = _AIRTHINGS_COND_META[typeSelect.value];
       const isAirthings = Boolean(atMeta);
       const isOutdoor = typeSelect.value === 'outdoor_temp';
-      const isBatt = !isTime && !isDay && !isDom && !isStatus && !isPeak && !isAirthings;
+      const isBatt = !isTime && !isDay && !isDom && !isStatus && !isPeak && !isOccupancy && !isAirthings;
       battWrap.hidden = !(isBatt || isAirthings);
       if (locSelect) locSelect.hidden = !isOutdoor;
+      if (occWrap) occWrap.hidden = !isOccupancy;
       if (peakWrap) peakWrap.hidden = !isPeak;
       if (statusWrap) statusWrap.hidden = !isStatus;
       timeWrap.hidden = !isTime;
@@ -2884,12 +2970,20 @@ function _renderEditorConditions() {
       domWrap.hidden = !isDom;
       opSelect.querySelectorAll('option').forEach((opt) => {
         if (['<', '<=', '>=', '>'].includes(opt.value)) {
-          opt.style.display = (isDay || isStatus || isPeak) ? 'none' : '';
+          opt.style.display = (isDay || isStatus || isPeak || isOccupancy) ? 'none' : '';
         }
       });
       _editorConditions[idx].type = typeSelect.value;
       if (isTime) {
         _editorConditions[idx].value = timeInput.value || '20:00';
+      } else if (isOccupancy) {
+        _editorConditions[idx].value = occValSelect ? occValSelect.value : 'home';
+        _editorConditions[idx].location_id = occLocSelect ? occLocSelect.value : 'maison';
+        _editorConditions[idx].occupancy_source = occSourceSelect ? occSourceSelect.value : 'auto';
+        if (!['=', '!='].includes(opSelect.value)) {
+          opSelect.value = '=';
+          _editorConditions[idx].operator = '=';
+        }
       } else if (isDay) {
         _editorConditions[idx].value = daySelect.value || 'weekend_or_holiday';
         if (!['=', '!='].includes(opSelect.value)) {
@@ -2946,6 +3040,24 @@ function _renderEditorConditions() {
     locSelect?.addEventListener('change', () => {
       if (_editorConditions[idx].type === 'outdoor_temp') {
         _editorConditions[idx].location_id = locSelect.value || 'maison';
+      }
+    });
+
+    occValSelect?.addEventListener('change', () => {
+      if (_editorConditions[idx].type === 'occupancy') {
+        _editorConditions[idx].value = occValSelect.value || 'home';
+      }
+    });
+
+    occLocSelect?.addEventListener('change', () => {
+      if (_editorConditions[idx].type === 'occupancy') {
+        _editorConditions[idx].location_id = occLocSelect.value || 'maison';
+      }
+    });
+
+    occSourceSelect?.addEventListener('change', () => {
+      if (_editorConditions[idx].type === 'occupancy') {
+        _editorConditions[idx].occupancy_source = occSourceSelect.value || 'auto';
       }
     });
 
@@ -3009,6 +3121,8 @@ function _syncEditorConditionsFromDom() {
       value = row.querySelector('.auto-cond-val-dom')?.value || '1';
     } else if (type === 'device_status') {
       value = row.querySelector('.auto-cond-val-status')?.value || 'offline';
+    } else if (type === 'occupancy') {
+      value = row.querySelector('.auto-cond-val-occupancy')?.value || 'home';
     } else if (type === 'peak_event') {
       value = row.querySelector('.auto-cond-val-peak')?.value || 'active';
     } else {
@@ -3017,6 +3131,9 @@ function _syncEditorConditionsFromDom() {
     const condObj = { type, operator, value };
     if (type === 'outdoor_temp') {
       condObj.location_id = row.querySelector('.auto-cond-loc')?.value || 'maison';
+    } else if (type === 'occupancy') {
+      condObj.location_id = row.querySelector('.auto-cond-occ-loc')?.value || 'maison';
+      condObj.occupancy_source = row.querySelector('.auto-cond-occ-source')?.value || 'auto';
     }
     result.push(condObj);
   });
@@ -3414,7 +3531,7 @@ $('auto-add-peak-presets')?.addEventListener('click', async () => {
       status.textContent = `✓ ${j.created_count || 9} règles de pointe créées / mises à jour.`;
       setTimeout(() => { status.hidden = true; }, 4000);
     }
-    loadAutomation();
+    loadRules({ silent: true });
   } catch (err) {
     if (status) status.textContent = 'Erreur : ' + (err.message || err);
   } finally {
@@ -3438,7 +3555,7 @@ $('auto-add-sinope-outdoor-presets')?.addEventListener('click', async () => {
       status.textContent = `✓ ${j.created_count || 2} règles d'hystérésis Sinopé Maison créées / mises à jour.`;
       setTimeout(() => { status.hidden = true; }, 4000);
     }
-    loadAutomation();
+    loadRules({ silent: true });
   } catch (err) {
     if (status) status.textContent = 'Erreur : ' + (err.message || err);
   } finally {
@@ -3538,6 +3655,11 @@ document.getElementById('auto-form')?.addEventListener('submit', async (e) => {
         showToast('Veuillez entrer un seuil numérique valide pour le capteur Airthings.', 'error');
         return;
       }
+    } else if (c.type === 'occupancy') {
+      if (!c.value || !['home', 'away'].includes(String(c.value).toLowerCase())) {
+        showToast('Veuillez choisir Présent ou Absent pour la condition de présence.', 'error');
+        return;
+      }
     } else if (c.type === 'device_status') {
       if (!c.value || !['offline', 'online'].includes(String(c.value).toLowerCase())) {
         showToast('Veuillez choisir un état en ligne ou hors ligne.', 'error');
@@ -3619,7 +3741,7 @@ document.getElementById('auto-form')?.addEventListener('submit', async (e) => {
     status.textContent = 'Enregistré ✓';
     setTimeout(() => { status.hidden = true; }, 2000);
     closeAutomationEditor();
-    loadAutomation();
+    loadRules({ silent: true });
   } catch (err) {
     status.textContent = 'Échec : ' + (err.message || err);
   }

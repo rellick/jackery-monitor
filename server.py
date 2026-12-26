@@ -999,6 +999,8 @@ async def poll_loop() -> None:
                         airthings_devices=_get_enriched_airthings_devices(),
                         hilo_challenges=state.hilo.get_cached_challenges(),
                         outdoor_temps=_build_outdoor_temps_map(),
+                        daikin_devices=state.daikin.get_cached_devices() if getattr(state, "daikin", None) else [],
+                        occupancy_by_loc=_build_occupancy_map(),
                     )
 
                     for rule in fired:
@@ -4554,6 +4556,7 @@ async def sinope_poller_loop():
                                 ))
                             elif temp_c >= freeze_limit + 1.0:
                                 notifications.clear_alert_state(f"freeze_{d['device_sn']}")
+                    await _evaluate_automations_now()
                     await broadcast_status("telemetry")
         except asyncio.CancelledError:
             break
@@ -4672,6 +4675,44 @@ def _build_outdoor_temps_map() -> dict[str, float]:
     return out
 
 
+def _build_occupancy_map() -> dict[str, dict[str, Any]]:
+    """Return per-location occupancy status ('home'/'away') for Daikin, Sinopé, and auto."""
+    out: dict[str, dict[str, Any]] = {}
+    daikin_obj = getattr(state, "daikin", None)
+    daikin_devs = daikin_obj.get_cached_devices() if daikin_obj else []
+    daikin_by_loc: dict[str, list[dict[str, Any]]] = {}
+    for d in daikin_devs:
+        if not isinstance(d, dict):
+            continue
+        lid = str(d.get("location_id") or "maison").strip().lower()
+        daikin_by_loc.setdefault(lid, []).append(d)
+
+    for loc in locations.list_locations():
+        lid = str(loc.get("id") or "").strip().lower()
+        if not lid:
+            continue
+        sinope_mode = str(loc.get("sinope_occupancy_mode") or loc.get("occupancy_mode") or "home").strip().lower()
+        if sinope_mode not in ("home", "away"):
+            sinope_mode = "home"
+        daikin_mode = str(loc.get("daikin_occupancy_mode") or "home").strip().lower()
+        if daikin_mode not in ("home", "away"):
+            daikin_mode = "home"
+        loc_d = daikin_by_loc.get(lid) or []
+        has_daikin = len(loc_d) > 0
+        for d in loc_d:
+            if d.get("geofencing_away") is not None:
+                daikin_mode = "away" if d["geofencing_away"] else "home"
+                break
+        auto_mode = daikin_mode if has_daikin else sinope_mode
+        out[lid] = {
+            "sinope": sinope_mode,
+            "daikin": daikin_mode,
+            "has_daikin": has_daikin,
+            "auto": auto_mode,
+        }
+    return out
+
+
 def _build_automation_soc_maps() -> tuple[dict[str, float], dict[str, bool], str | None]:
     active_sn = state.device.device_sn if state.device else None
     active_model_code = getattr(state.device, "model_code", None) if state.device else None
@@ -4770,6 +4811,8 @@ async def hilo_poller_loop():
                         airthings_devices=_get_enriched_airthings_devices(),
                         hilo_challenges=challenges or state.hilo.get_cached_challenges(),
                         outdoor_temps=_build_outdoor_temps_map(),
+                        daikin_devices=state.daikin.get_cached_devices() if getattr(state, "daikin", None) else [],
+                        occupancy_by_loc=_build_occupancy_map(),
                     )
                 except Exception as ae:
                     log.warning("automation evaluate failed in hilo poller: %s", ae)
@@ -4914,6 +4957,8 @@ async def midea_schedule_loop():
                     airthings_devices=_get_enriched_airthings_devices(),
                     hilo_challenges=state.hilo.get_cached_challenges(),
                     outdoor_temps=_build_outdoor_temps_map(),
+                    daikin_devices=state.daikin.get_cached_devices() if getattr(state, "daikin", None) else [],
+                    occupancy_by_loc=_build_occupancy_map(),
                 )
             except Exception as ae:
                 log.warning("automation evaluate error in schedule loop: %s", ae)
@@ -5015,6 +5060,8 @@ async def airthings_poller_loop():
                             airthings_devices=devs,
                             hilo_challenges=state.hilo.get_cached_challenges(),
                             outdoor_temps=_build_outdoor_temps_map(),
+                            daikin_devices=state.daikin.get_cached_devices() if getattr(state, "daikin", None) else [],
+                            occupancy_by_loc=_build_occupancy_map(),
                         )
                     except Exception as ae:
                         log.warning("automation evaluate failed in airthings poller: %s", ae)
@@ -6911,7 +6958,8 @@ async def _evaluate_automations_now() -> list[dict]:
     try:
         tz_off = int(device_location.get_tz_offset() or 0)
         soc_by_sn, online_by_sn, active_sn = _build_automation_soc_maps()
-        return await state.automation.evaluate(
+        daikin_devs = state.daikin.get_cached_devices() if getattr(state, "daikin", None) else []
+        fired = await state.automation.evaluate(
             soc_by_sn,
             active_sn=active_sn,
             tz_offset=tz_off,
@@ -6919,7 +6967,40 @@ async def _evaluate_automations_now() -> list[dict]:
             airthings_devices=_get_enriched_airthings_devices(),
             hilo_challenges=state.hilo.get_cached_challenges(),
             outdoor_temps=_build_outdoor_temps_map(),
+            daikin_devices=daikin_devs,
+            occupancy_by_loc=_build_occupancy_map(),
         )
+        for rule in fired:
+            host = rule.get("kasa_host")
+            if host:
+                try:
+                    await _kasa_update_probe_and_notify(
+                        host,
+                        success=True,
+                        is_on=(rule.get("action") in ("on", "true", "enable", "1", 1, True)),
+                    )
+                except Exception as ke:
+                    log.debug("kasa update probe notify failed for %s: %s", host, ke)
+            await broadcast({
+                "type": "automation_fired",
+                "data": {
+                    "id": rule.get("id"),
+                    "name": rule.get("name"),
+                    "action": rule.get("action"),
+                    "action_type": rule.get("action_type") or ("jackery_setting" if rule.get("setting") else "kasa"),
+                    "setting": rule.get("setting"),
+                    "kasa_alias": rule.get("kasa_alias"),
+                    "kasa_host": rule.get("kasa_host"),
+                    "wemo_alias": rule.get("wemo_alias"),
+                    "wemo_host": rule.get("wemo_host"),
+                    "sinope_location_id": rule.get("sinope_location_id"),
+                    "sinope_location_name": rule.get("sinope_location_name"),
+                    "jackery_device_sn": rule.get("jackery_device_sn"),
+                    "jackery_device_name": rule.get("jackery_device_name"),
+                    "last_fired": rule.get("last_fired"),
+                },
+            })
+        return fired
     except Exception as e:
         log.warning("Immediate automation evaluation failed: %s", e)
         return []
@@ -7395,6 +7476,7 @@ async def _apply_location_occupancy_mode(
         saved_home_setpoints=saved_map,
         saved_daikin_home=saved_daikin,
     )
+    asyncio.create_task(_evaluate_automations_now())
     schedule_broadcast_status("telemetry")
     return {
         "ok": True,
@@ -7698,6 +7780,7 @@ async def api_sinope_poll():
                     ts=now,
                     power_w=power_w,
                 )
+        await _evaluate_automations_now()
         schedule_broadcast_status("telemetry")
     return {"devices": _enrich_sinope_devices(devs)}
 
@@ -8279,6 +8362,8 @@ async def api_hilo_poll(location_id: str | None = None):
             airthings_devices=_get_enriched_airthings_devices(),
             hilo_challenges=challenges or state.hilo.get_cached_challenges(),
             outdoor_temps=_build_outdoor_temps_map(),
+            daikin_devices=state.daikin.get_cached_devices() if getattr(state, "daikin", None) else [],
+            occupancy_by_loc=_build_occupancy_map(),
         )
     except Exception as e:
         log.warning("automation evaluate on hilo poll failed: %s", e)
@@ -9006,6 +9091,8 @@ async def api_airthings_poll():
             airthings_devices=devs,
             hilo_challenges=state.hilo.get_cached_challenges(),
             outdoor_temps=_build_outdoor_temps_map(),
+            daikin_devices=state.daikin.get_cached_devices() if getattr(state, "daikin", None) else [],
+            occupancy_by_loc=_build_occupancy_map(),
         )
     except Exception as e:
         log.warning("automation evaluate on airthings poll failed: %s", e)

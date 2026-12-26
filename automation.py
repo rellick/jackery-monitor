@@ -65,11 +65,13 @@ AIRTHINGS_CONDITION_TYPES = (
 VALID_TRIGGERS = (
     "battery_percent", "time_of_day", "day_of_week", "weekday",
     "day_of_month", "device_status", "peak_event", "outdoor_temp",
+    "occupancy",
     *AIRTHINGS_CONDITION_TYPES,
 )
 VALID_CONDITION_TYPES = (
     "battery_percent", "time_of_day", "day_of_week",
     "day_of_month", "device_status", "peak_event", "outdoor_temp",
+    "occupancy",
     *AIRTHINGS_CONDITION_TYPES,
 )
 VALID_ACTION_TYPES = (
@@ -109,6 +111,37 @@ PEAK_EVENT_VALUE_ALIASES = {
     "normal": "none",
 }
 VALID_PEAK_EVENT_VALUES = ("active", "preheat", "recovery", "scheduled", "upcoming", "none")
+
+OCCUPANCY_VALUE_ALIASES = {
+    "home": "home",
+    "present": "home",
+    "présent": "home",
+    "maison": "home",
+    "at_home": "home",
+    "true": "home",
+    "1": "home",
+    "away": "away",
+    "absent": "away",
+    "absente": "away",
+    "false": "away",
+    "0": "away",
+}
+VALID_OCCUPANCY_VALUES = ("home", "away")
+
+OCCUPANCY_SOURCE_ALIASES = {
+    "auto": "auto",
+    "any": "auto",
+    "residence": "auto",
+    "daikin": "daikin",
+    "thermopompe": "daikin",
+    "heatpump": "daikin",
+    "geofencing": "daikin",
+    "sinope": "sinope",
+    "sinopé": "sinope",
+    "plinthes": "sinope",
+    "neviweb": "sinope",
+}
+VALID_OCCUPANCY_SOURCES = ("auto", "daikin", "sinope")
 
 CONDITION_TYPE_ALIASES = {
     "soc": "battery_percent",
@@ -156,6 +189,12 @@ CONDITION_TYPE_ALIASES = {
     "outdoor_temperature": "outdoor_temp",
     "temperature_exterieure": "outdoor_temp",
     "outside_temp": "outdoor_temp",
+    "occupancy": "occupancy",
+    "occupancy_mode": "occupancy",
+    "presence": "occupancy",
+    "présence": "occupancy",
+    "home_away": "occupancy",
+    "present_absent": "occupancy",
 }
 
 AIRTHINGS_METRIC_MAP = {
@@ -512,6 +551,91 @@ def _resolve_outdoor_temp(
     return None
 
 
+def _resolve_occupancy_mode(
+    cond_location_id: str | None,
+    cond_source: str | None,
+    rule_location_id: str | None,
+    occupancy_by_loc: dict[str, Any] | None,
+    daikin_devices: list[dict] | None = None,
+) -> str | None:
+    """Resolve current occupancy mode ('home' or 'away') for a location & source."""
+    loc_id = (cond_location_id or rule_location_id or "maison").strip().lower()
+    if not loc_id or loc_id in ("any", "all"):
+        loc_id = "maison"
+
+    raw_src = (cond_source or "auto").strip().lower()
+    src = OCCUPANCY_SOURCE_ALIASES.get(raw_src, "auto")
+
+    def _norm_mode(v: Any) -> str | None:
+        if v is None or v == "":
+            return None
+        if isinstance(v, bool):
+            return "home" if v else "away"
+        return OCCUPANCY_VALUE_ALIASES.get(str(v).strip().lower())
+
+    def _daikin_live_mode() -> str | None:
+        if not daikin_devices:
+            return None
+        for dev in daikin_devices:
+            if not isinstance(dev, dict):
+                continue
+            dev_loc = str(dev.get("location_id") or "maison").strip().lower()
+            if dev_loc != loc_id:
+                continue
+            gf = dev.get("geofencing_away")
+            if gf is not None:
+                return "away" if bool(gf) else "home"
+        return None
+
+    entry = None
+    if isinstance(occupancy_by_loc, dict):
+        for k, v in occupancy_by_loc.items():
+            if str(k).strip().lower() == loc_id:
+                entry = v
+                break
+
+    if isinstance(entry, str):
+        return _norm_mode(entry)
+
+    if isinstance(entry, dict):
+        if src == "daikin":
+            live = _daikin_live_mode()
+            if live is not None:
+                return live
+            return _norm_mode(entry.get("daikin") or entry.get("daikin_occupancy_mode"))
+        if src == "sinope":
+            return _norm_mode(
+                entry.get("sinope")
+                or entry.get("sinope_occupancy_mode")
+                or entry.get("occupancy_mode")
+            )
+        # src == "auto": prefer Daikin when the location has a Daikin thermostat, else Sinopé
+        explicit_auto = _norm_mode(entry.get("auto"))
+        if explicit_auto is not None:
+            return explicit_auto
+        if entry.get("has_daikin"):
+            live = _daikin_live_mode()
+            if live is not None:
+                return live
+            d_val = _norm_mode(entry.get("daikin") or entry.get("daikin_occupancy_mode"))
+            if d_val is not None:
+                return d_val
+        s_val = _norm_mode(
+            entry.get("sinope")
+            or entry.get("sinope_occupancy_mode")
+            or entry.get("occupancy_mode")
+        )
+        if s_val is not None:
+            return s_val
+        return _norm_mode(entry.get("daikin") or entry.get("daikin_occupancy_mode"))
+
+    if src in ("auto", "daikin"):
+        live = _daikin_live_mode()
+        if live is not None:
+            return live
+    return None
+
+
 def _evaluate_condition(
     cond: dict,
     soc: float | None,
@@ -524,11 +648,31 @@ def _evaluate_condition(
     outdoor_temps: dict[str, float] | None = None,
     daikin_devices: list[dict] | None = None,
     rule_location_id: str | None = None,
+    occupancy_by_loc: dict[str, Any] | None = None,
 ) -> bool:
     raw_type = cond.get("type") or cond.get("trigger") or "battery_percent"
     cond_type = CONDITION_TYPE_ALIASES.get(raw_type, raw_type)
     op = cond.get("operator")
     val = cond.get("value")
+
+    if cond_type == "occupancy":
+        current_mode = _resolve_occupancy_mode(
+            cond.get("location_id"),
+            cond.get("occupancy_source"),
+            rule_location_id,
+            occupancy_by_loc,
+            daikin_devices,
+        )
+        if current_mode is None:
+            return False
+        target_mode = OCCUPANCY_VALUE_ALIASES.get(str(val or "").strip().lower())
+        if target_mode not in VALID_OCCUPANCY_VALUES:
+            return False
+        if op in ("=", "=="):
+            return current_mode == target_mode
+        if op in ("!=", "<>"):
+            return current_mode != target_mode
+        return False
 
     if cond_type == "outdoor_temp":
         measured = _resolve_outdoor_temp(
@@ -612,6 +756,13 @@ def _evaluate_condition(
             return soc > threshold
         return False
 
+    elif cond_type == "occupancy":
+        raw_val = str(val).strip().lower()
+        clean_val = OCCUPANCY_VALUE_ALIASES.get(raw_val)
+        if clean_val not in VALID_OCCUPANCY_VALUES:
+            raise AutomationError("occupancy value must be 'home' or 'away'")
+        if op not in ("=", "==", "!="):
+            raise AutomationError("occupancy operator must be '=' or '!='")
     elif cond_type == "device_status":
         if is_online is None:
             return False
@@ -773,6 +924,7 @@ def _matches(
     hilo_challenges: list[dict] | None = None,
     outdoor_temps: dict[str, float] | None = None,
     daikin_devices: list[dict] | None = None,
+    occupancy_by_loc: dict[str, Any] | None = None,
 ) -> bool:
     ts = now_ts if now_ts is not None else time.time()
     tz = _resolve_tz_offset(tz_offset, ts)
@@ -790,6 +942,7 @@ def _matches(
                 outdoor_temps=outdoor_temps,
                 daikin_devices=daikin_devices,
                 rule_location_id=rule_loc_id,
+                occupancy_by_loc=occupancy_by_loc,
             )
             for c in conditions
         )
@@ -810,6 +963,7 @@ def _matches(
         outdoor_temps=outdoor_temps,
         daikin_devices=daikin_devices,
         rule_location_id=rule_loc_id,
+        occupancy_by_loc=occupancy_by_loc,
     )
 
 
@@ -843,6 +997,13 @@ def _validate_condition(cond: dict) -> dict:
         clean_val = val_num
         if cond_type == "outdoor_temp" and op not in ("<", "<=", "=", "==", "!=", ">=", ">"):
             raise AutomationError("outdoor_temp operator must be numeric (<, <=, =, !=, >=, >)")
+    elif cond_type == "occupancy":
+        raw_val = str(val).strip().lower()
+        clean_val = OCCUPANCY_VALUE_ALIASES.get(raw_val)
+        if clean_val not in VALID_OCCUPANCY_VALUES:
+            raise AutomationError("occupancy value must be 'home' or 'away'")
+        if op not in ("=", "==", "!="):
+            raise AutomationError("occupancy operator must be '=' or '!='")
     elif cond_type == "device_status":
         raw_val = str(val).strip().lower()
         if raw_val in ("offline", "disconnected", "false", "0"):
@@ -906,8 +1067,11 @@ def _validate_condition(cond: dict) -> dict:
         out_cond["airthings_device_sn"] = str(cond["airthings_device_sn"]).strip()
     if cond.get("location_id"):
         out_cond["location_id"] = str(cond["location_id"]).strip().lower()
-    elif cond_type == "outdoor_temp":
+    elif cond_type in ("outdoor_temp", "occupancy"):
         out_cond["location_id"] = "maison"
+    if cond_type == "occupancy":
+        raw_src = str(cond.get("occupancy_source") or "auto").strip().lower()
+        out_cond["occupancy_source"] = OCCUPANCY_SOURCE_ALIASES.get(raw_src, "auto")
     return out_cond
 
 
@@ -1269,7 +1433,8 @@ class AutomationEngine:
                        airthings_devices: list[dict] | None = None,
                        hilo_challenges: list[dict] | None = None,
                        outdoor_temps: dict[str, float] | None = None,
-                       daikin_devices: list[dict] | None = None) -> list[dict]:
+                       daikin_devices: list[dict] | None = None,
+                       occupancy_by_loc: dict[str, Any] | None = None) -> list[dict]:
         """Walk all enabled rules. `soc_by_sn` is a dict mapping each Jackery
            device's serial number to its current battery_percent.
            `online_by_sn` is an optional dict mapping device SN to online bool.
@@ -1277,6 +1442,7 @@ class AutomationEngine:
            `hilo_challenges` is an optional list of Hilo challenge / peak events.
            `outdoor_temps` is an optional dict mapping location_id -> outdoor °C.
            `daikin_devices` is an optional list of cached Daikin devices.
+           `occupancy_by_loc` is an optional dict mapping location_id -> occupancy state.
            Each rule is evaluated against ITS target device's SOC and online status;
            rules with no target sn fall back to the active device.
 
@@ -1289,6 +1455,7 @@ class AutomationEngine:
         hilo_list = hilo_challenges or []
         out_temp_map = outdoor_temps or {}
         daikin_list = daikin_devices or []
+        occ_map = occupancy_by_loc or {}
         if not self.rules:
             return []
 
@@ -1333,6 +1500,25 @@ class AutomationEngine:
                 return _resolve_outdoor_temp(None, rule_loc, out_temp_map, daikin_list) is None
             return False
 
+        def _missing_occupancy(r: dict) -> bool:
+            rule_loc = r.get("sinope_location_id")
+            conds = r.get("conditions")
+            if conds:
+                for c in conds:
+                    if CONDITION_TYPE_ALIASES.get(c.get("type") or "", c.get("type")) == "occupancy":
+                        if _resolve_occupancy_mode(
+                            c.get("location_id"),
+                            c.get("occupancy_source"),
+                            rule_loc,
+                            occ_map,
+                            daikin_list,
+                        ) is None:
+                            return True
+                return False
+            if CONDITION_TYPE_ALIASES.get(r.get("trigger") or "", r.get("trigger")) == "occupancy":
+                return _resolve_occupancy_mode(None, None, rule_loc, occ_map, daikin_list) is None
+            return False
+
         enabled_rules = [r for r in self.rules if r.get("enabled", True)]
         if not enabled_rules:
             return []
@@ -1342,8 +1528,10 @@ class AutomationEngine:
             and not at_list
             and not out_temp_map
             and not daikin_list
+            and not occ_map
             and all(
-                _requires_batt(r) or _requires_status(r) or _requires_airthings(r) or _missing_outdoor_temp(r)
+                _requires_batt(r) or _requires_status(r) or _requires_airthings(r)
+                or _missing_outdoor_temp(r) or _missing_occupancy(r)
                 for r in enabled_rules
             )
         ):
@@ -1376,6 +1564,8 @@ class AutomationEngine:
                     continue
                 if _missing_outdoor_temp(rule):
                     continue
+                if _missing_occupancy(rule):
+                    continue
                 matches_now = _matches(
                     rule,
                     float(soc) if soc is not None else None,
@@ -1386,6 +1576,7 @@ class AutomationEngine:
                     hilo_challenges=hilo_list,
                     outdoor_temps=out_temp_map,
                     daikin_devices=daikin_list,
+                    occupancy_by_loc=occ_map,
                 )
 
                 last = rule.get("last_state")
